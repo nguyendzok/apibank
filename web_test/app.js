@@ -505,7 +505,18 @@ function selectSavedSession(item) {
   if (!item?.token) return;
   savedSessions.value = item.session_id;
   setActiveMbbankSession(item, item.token);
-  renderJson({ ok: true, action: "session.selected", data: { session: item, endpoints: { balance: "/api/balance?token=<token>", history_10: "/api/transaction-history?token=<token>" } } });
+  renderJson({
+    ok: true,
+    action: "session.selected",
+    data: {
+      session: item,
+      endpoints: {
+        balance: "/api/balance?token=<token>",
+        history_10: "/historyapimbb/<token>",
+        history_10_api: "/api/transaction-history?limit=10&token=<token>",
+      },
+    },
+  });
   highlightActiveSessionButton();
 }
 
@@ -580,7 +591,7 @@ async function checkBalance() {
 async function checkTransactionHistory() {
   const token = checkedActionToken();
   if (!token) return;
-  await requestJson(`/api/transaction-history?limit=10&token=${encodeURIComponent(token)}`);
+  await requestJson(`/historyapimbb/${encodeURIComponent(token)}`);
 }
 
 async function loadHealth() {
@@ -593,9 +604,53 @@ function buildApiDocs() {
   const baseUrl = window.location.origin;
   const token = activeToken() || SAMPLE_PUBLIC_TOKEN;
   const withToken = (path) => `${baseUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  const historyDirectUrl = `${baseUrl}/historyapimbb/${encodeURIComponent(token)}`;
+  const historySample = {
+    totalRows: "23",
+    maxAcentrysmo: "15400380592",
+    transactionInfos: [
+      {
+        id: "15200528490",
+        arrangementId: "043208795,VND-1719225343588-f60598f689b4727410b23271dcf70b811f86b1d47ab4dfd3ebe15caf0214ebd2",
+        reference: "000ZP03XX41626664",
+        xref: "0002416188729436",
+        description: "GIAO DICH THE 3705 TAI APPLE.COM/BILLITUNES.COMIE",
+        category: "transaction_CategoryCardSpend",
+        bookingDate: "2024-06-09",
+        valueDate: "2024-06-10",
+        amount: "260000",
+        currency: "VND",
+        creditDebitIndicator: "DBIT",
+        runningBalance: "63000",
+        ofsAcctNo: "00000036023",
+        ofsAcctName: "NOSTRO-VCB-THANH TOAN VISA",
+        creditorBankNameVn: "Ngân hàng Thương mại Cổ phần Tiên Phong",
+        creditorBankNameEn: "Tien Phong Commercial Joint Stock Bank",
+      },
+      {
+        id: "15200522600",
+        arrangementId: "00005308795,VND-1719225343588-f60598f689b4727410b23271dcf70b811f86b1d47ab4dfd3ebe15caf0214ebd2",
+        reference: "661V602241626017",
+        xref: "PGN0001146543592",
+        description: "chuyen khoan-090624-11:10:16 906455",
+        category: "transaction_CategoryMoneyIn",
+        bookingDate: "2024-06-09",
+        valueDate: "2024-06-10",
+        amount: "300000",
+        currency: "VND",
+        creditDebitIndicator: "CRDT",
+        runningBalance: "323000",
+        ofsAcctNo: "16467921",
+        creditorBankNameVn: "Ngân hàng Á Châu",
+        creditorBankNameEn: "Asia Commercial Bank",
+      },
+    ],
+  };
   return {
     ok: true,
     action: "api.docs",
+    title: "Tài liệu API",
+    active_bank: "MBBANK",
     base_url: baseUrl,
     token: {
       format: `${PUBLIC_TOKEN_LENGTH} ký tự`,
@@ -680,18 +735,22 @@ function buildApiDocs() {
       },
       transaction_history_10: {
         method: "GET",
+        title: "Lịch sử 10 giao dịch gần nhất",
+        url: historyDirectUrl,
+        display: `GET ${historyDirectUrl}`,
+        token_required: true,
+        note: "Endpoint này trả thẳng JSON lịch sử theo format transactionInfos, không bọc ok/data.",
+        sample_response: historySample,
+      },
+      transaction_history_10_api: {
+        method: "GET",
         url: withToken("/api/transaction-history?limit=10"),
         token_required: true,
+        note: "Endpoint API chuẩn vẫn bọc response trong ok/data/meta, nhưng data có cùng format với transactionInfos.",
         sample_response: {
           ok: true,
           action: "transaction_history",
-          data: {
-            limit: 10,
-            accountNo: "0123456789",
-            transactionHistoryList: [
-              { transactionDate: "23/06/2026 13:00:00", creditAmount: "250000", debitAmount: "0", description: "..." },
-            ],
-          },
+          data: historySample,
         },
       },
       userinfo: {

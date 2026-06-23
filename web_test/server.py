@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import io
@@ -92,6 +93,7 @@ READ_ONLY_ENDPOINTS = {
     "balance": "/api/balance",
     "userinfo": "/api/userinfo",
     "transaction_history": "/api/transaction-history",
+    "transaction_history_direct": "/historyapimbb/<token>",
     "card_list": "/api/cards",
     "saving_list": "/api/savings",
     "loan_list": "/api/loans",
@@ -781,18 +783,154 @@ def filter_balance_for_account(balance: Any, account_no: str) -> dict[str, Any]:
 
 def transaction_timestamp(transaction: dict[str, Any]) -> float:
     raw = str(transaction.get("transactionDate") or transaction.get("postingDate") or "").strip()
-    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%Y%m%d"):
         try:
-            return dt.datetime.strptime(raw[:19], fmt).timestamp()
+            sample = raw[:19] if "%H" in fmt else raw[:10]
+            if fmt == "%Y%m%d":
+                sample = raw[:8]
+            return dt.datetime.strptime(sample, fmt).timestamp()
         except ValueError:
             continue
     return 0.0
 
 
-def limit_transaction_history(history: Any, limit: int, account_no: str = "") -> dict[str, Any]:
+def clean_money(value: Any) -> str:
+    raw = str(value if value is not None else "").strip()
+    if not raw:
+        return "0"
+    normalized = re.sub(r"[^\d.\-]", "", raw)
+    if normalized in {"", "-", ".", "-."}:
+        return "0"
+    try:
+        amount = Decimal(normalized)
+    except InvalidOperation:
+        return raw
+    if amount == amount.to_integral_value():
+        return str(int(amount))
+    return format(amount.normalize(), "f")
+
+
+def amount_decimal(value: Any) -> Decimal:
+    try:
+        return Decimal(clean_money(value))
+    except InvalidOperation:
+        return Decimal("0")
+
+
+def history_date(value: Any) -> str:
+    raw = str(value or "").strip()
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%Y%m%d"):
+        try:
+            sample = raw[:19] if "%H" in fmt else raw[:10]
+            if fmt == "%Y%m%d":
+                sample = raw[:8]
+            return dt.datetime.strptime(sample, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return raw[:10]
+
+
+def first_text(transaction: dict[str, Any], *keys: str, default: str = "") -> str:
+    for key in keys:
+        value = transaction.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return default
+
+
+def numeric_transaction_id(transaction: dict[str, Any]) -> str:
+    for key in ("id", "transactionId", "xref", "docId", "refNo", "reference"):
+        raw = str(transaction.get(key) or "").strip()
+        if not raw:
+            continue
+        digits = re.sub(r"\D", "", raw)
+        if digits:
+            return digits[:18]
+    seed = json.dumps(to_jsonable(transaction), sort_keys=True, ensure_ascii=False)
+    return str(int(hashlib.sha1(seed.encode("utf-8")).hexdigest()[:15], 16))
+
+
+def credit_debit_indicator(transaction: dict[str, Any]) -> str:
+    raw = first_text(transaction, "creditDebitIndicator", "transactionType", "type").upper()
+    credit = amount_decimal(transaction.get("creditAmount") or transaction.get("credit") or transaction.get("crAmount"))
+    debit = amount_decimal(transaction.get("debitAmount") or transaction.get("debit") or transaction.get("drAmount"))
+    if raw in {"CRDT", "CREDIT", "IN", "MONEYIN"} or credit > 0:
+        return "CRDT"
+    if raw in {"DBIT", "DEBIT", "OUT", "MONEYOUT"} or debit > 0:
+        return "DBIT"
+    amount = amount_decimal(transaction.get("amount"))
+    return "DBIT" if amount < 0 else "CRDT"
+
+
+def transaction_category(transaction: dict[str, Any], indicator: str) -> str:
+    raw = first_text(transaction, "category", "transactionType", "type")
+    description = first_text(transaction, "description", "addDescription").lower()
+    if raw.startswith("transaction_Category"):
+        return raw
+    if "card" in raw.lower() or "giao dich the" in description or "visa" in description:
+        return "transaction_CategoryCardSpend"
+    return "transaction_CategoryMoneyIn" if indicator == "CRDT" else "transaction_CategoryMoneyOut"
+
+
+def transaction_amount(transaction: dict[str, Any], indicator: str) -> str:
+    if indicator == "CRDT":
+        amount = clean_money(transaction.get("creditAmount") or transaction.get("amount"))
+    else:
+        amount = clean_money(transaction.get("debitAmount") or transaction.get("amount"))
+    return amount[1:] if amount.startswith("-") else amount
+
+
+def normalize_transaction_info(transaction: dict[str, Any], account_no: str = "") -> dict[str, Any]:
+    indicator = credit_debit_indicator(transaction)
+    txn_id = numeric_transaction_id(transaction)
+    currency = first_text(transaction, "currency", "ccy", "ccyCd", default="VND")
+    ref = first_text(transaction, "reference", "refNo", "traceCode", default=txn_id)
+    xref = first_text(transaction, "xref", "docId", "transactionId", "tracingType", default=ref)
+    booking_raw = first_text(transaction, "bookingDate", "transactionDate", "postingDate", "dueDate")
+    value_raw = first_text(transaction, "valueDate", "postingDate", "transactionDate", "dueDate", default=booking_raw)
+    other_account = first_text(
+        transaction,
+        "ofsAcctNo",
+        "beneficiaryAccount",
+        "benAccountNo",
+        "senderAccount",
+        "accountNo",
+    )
+    if other_account == account_no:
+        other_account = first_text(transaction, "beneficiaryAccount", "benAccountNo", "ofsAcctNo")
+    return {
+        "id": txn_id,
+        "arrangementId": first_text(
+            transaction,
+            "arrangementId",
+            default=f"{account_no or first_text(transaction, 'accountNo')},{currency}-{ref}",
+        ),
+        "reference": ref,
+        "xref": xref,
+        "description": first_text(transaction, "description", "addDescription", "content"),
+        "category": transaction_category(transaction, indicator),
+        "bookingDate": history_date(booking_raw),
+        "valueDate": history_date(value_raw),
+        "amount": transaction_amount(transaction, indicator),
+        "currency": currency,
+        "creditDebitIndicator": indicator,
+        "runningBalance": clean_money(
+            transaction.get("runningBalance")
+            or transaction.get("availableBalance")
+            or transaction.get("balance")
+            or transaction.get("currentBalance")
+        ),
+        "ofsAcctNo": other_account,
+        "ofsAcctName": first_text(transaction, "ofsAcctName", "benAccountName", "senderName"),
+        "creditorBankNameVn": first_text(transaction, "creditorBankNameVn", "bankName", "benBankName"),
+        "creditorBankNameEn": first_text(transaction, "creditorBankNameEn", "bankNameEn", "benBankNameEn"),
+    }
+
+
+def format_transaction_history(history: Any, limit: int, account_no: str = "") -> dict[str, Any]:
     history_json = to_jsonable(history)
     if not isinstance(history_json, dict):
-        return {"transactionHistoryList": [], "raw": history_json}
+        return {"totalRows": "0", "maxAcentrysmo": "", "transactionInfos": []}
     transactions = history_json.get("transactionHistoryList")
     if not isinstance(transactions, list):
         transactions = []
@@ -801,11 +939,14 @@ def limit_transaction_history(history: Any, limit: int, account_no: str = "") ->
         key=transaction_timestamp,
         reverse=True,
     )
-    history_json["transactionHistoryList"] = sorted_transactions[:limit]
-    history_json["limit"] = limit
-    if account_no:
-        history_json["accountNo"] = account_no
-    return history_json
+    total_rows = str(history_json.get("totalRows") or history_json.get("total") or len(sorted_transactions))
+    transaction_infos = [normalize_transaction_info(item, account_no) for item in sorted_transactions[:limit]]
+    numeric_ids = [int(item["id"]) for item in transaction_infos if str(item.get("id") or "").isdigit()]
+    return {
+        "totalRows": total_rows,
+        "maxAcentrysmo": str(history_json.get("maxAcentrysmo") or (max(numeric_ids) if numeric_ids else "")),
+        "transactionInfos": transaction_infos,
+    }
 
 
 def session_public_info(session: dict[str, Any]) -> dict[str, Any]:
@@ -1075,7 +1216,8 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
         "usage": {
             "header": "X-MBBank-Token: <token>",
             "query": "/api/balance?token=<token>",
-            "history_10": "/api/transaction-history?token=<token>",
+            "history_10": "/historyapimbb/<token>",
+            "history_10_api": "/api/transaction-history?limit=10&token=<token>",
             "body": {"token": "<token>"},
         },
         "endpoints": READ_ONLY_ENDPOINTS,
@@ -1525,7 +1667,11 @@ def mock_action(action: str, body: dict[str, Any]) -> dict[str, Any]:
         "accounts": lambda: mock_accounts(body),
         "balance": lambda: mock_balance(body),
         "userinfo": lambda: mock_userinfo(body),
-        "transaction_history": lambda: mock_transaction_history(body),
+        "transaction_history": lambda: format_transaction_history(
+            mock_transaction_history(body),
+            read_int(body, "limit", default=10, minimum=1, maximum=50),
+            account_number_from_body(body),
+        ),
         "card_list": mock_card_list,
         "saving_list": mock_saving_list,
         "loan_list": mock_loan_list,
@@ -1819,7 +1965,7 @@ def real_action(action: str, body: dict[str, Any]) -> Any:
         from_date = to_date - dt.timedelta(days=days)
         account_no = account_number_from_body(body)
         history = mb.getTransactionAccountHistory(accountNo=account_no or None, from_date=from_date, to_date=to_date)
-        return limit_transaction_history(history, limit, account_no)
+        return format_transaction_history(history, limit, account_no)
     if action == "card_list":
         return mb.getCardList()
     if action == "saving_list":
@@ -2206,9 +2352,31 @@ class ApiHandler(BaseHTTPRequestHandler):
             ),
         )
 
+    def handle_direct_history(self, parsed: Any) -> None:
+        prefix = "/historyapimbb/"
+        token = unquote(parsed.path[len(prefix) :]).strip("/")
+        if not token:
+            raise ValueError("Thieu token trong duong dan /historyapimbb/<token>.")
+        body = request_body_from_query(parsed)
+        body["token"] = token
+        body.setdefault("limit", "10")
+        body, token_info = apply_token_session(parsed, body, self.headers)
+        if token_info is None:
+            raise ValueError("Token khong hop le hoac khong tim thay phien MB da luu.")
+        mode = str(body.get("mode") or "real").lower()
+        data = mock_action("transaction_history", body) if mode == "mock" else real_action("transaction_history", body)
+        self.send_json(HTTPStatus.OK, data)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/") and not self.require_api_key():
+            return
+        if parsed.path.startswith("/historyapimbb/"):
+            try:
+                self.handle_direct_history(parsed)
+            except Exception as exc:
+                status, error = classify_error(exc)
+                self.send_json(status, response_payload(ok=False, action="historyapimbb", mode="unknown", error=error))
             return
         if parsed.path == "/api/health":
             self.send_json(
