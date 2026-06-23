@@ -1,11 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "functions": {
-    "api/index.py": {
-      "maxDuration": 60,
-      "excludeFiles": "{.git/**,.venv/**,docs/**,examples/**,mbbank_lib.egg-info/**,__pycache__/**,**/__pycache__/**,**/*.pyc}"
-    }
-  },
   "rewrites": [
     {
       "source": "/api/:path*",
