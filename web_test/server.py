@@ -978,6 +978,11 @@ def cache_bypass_requested(body: dict[str, Any]) -> bool:
     return raw in {"1", "true", "yes", "y", "on"}
 
 
+def compact_response_requested(body: dict[str, Any]) -> bool:
+    raw = str(body.get("compact") or body.get("minify") or "").strip().lower()
+    return raw in {"1", "true", "yes", "y", "on"}
+
+
 def read_history_cache(token: str, *, account_no: str, limit: int, days: int) -> dict[str, Any] | None:
     if not mongo_enabled() or not token:
         return None
@@ -2469,13 +2474,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             minimum=0,
             maximum=300,
         )
+        compact_response = compact_response_requested(body)
         if mode == "real" and cache_seconds > 0 and not cache_bypass_requested(body):
             cached = read_history_cache(token, account_no=account_no, limit=limit, days=days)
             if cached is not None:
                 self.send_json(
                     HTTPStatus.OK,
                     cached,
-                    compact=True,
+                    compact=compact_response,
                     extra_headers={"X-MBBank-Cache": "HIT", "X-MBBank-Cache-Seconds": str(cache_seconds)},
                 )
                 return
@@ -2492,7 +2498,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_json(
             HTTPStatus.OK,
             data,
-            compact=True,
+            compact=compact_response,
             extra_headers={
                 "X-MBBank-Cache": "BYPASS" if cache_bypass_requested(body) else "MISS",
                 "X-MBBank-Cache-Seconds": str(cache_seconds),

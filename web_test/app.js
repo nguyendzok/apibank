@@ -606,6 +606,7 @@ function buildApiDocs() {
   const withToken = (path) => `${baseUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
   const historyDirectUrl = `${baseUrl}/historyapimbb/${encodeURIComponent(token)}`;
   const historyRefreshUrl = `${historyDirectUrl}?refresh=1`;
+  const historyCompactUrl = `${historyDirectUrl}?compact=1`;
   const historySample = {
     totalRows: "23",
     maxAcentrysmo: "15400380592",
@@ -666,7 +667,7 @@ function buildApiDocs() {
       enabled: true,
       default_seconds: 15,
       env: "MBBANK_HISTORY_CACHE_SECONDS",
-      note: "Endpoint /historyapimbb/<token> trả nhanh bằng cache MongoDB. Thêm ?refresh=1 nếu muốn bỏ cache và lấy mới từ MB ngay.",
+      note: "Endpoint /historyapimbb/<token> mặc định trả JSON dạng dọc dễ đọc và vẫn dùng cache MongoDB. Thêm ?compact=1 nếu muốn JSON một dòng để máy đọc nhanh hơn, hoặc ?refresh=1 để lấy mới từ MB.",
     },
     endpoints: {
       health: {
@@ -747,8 +748,10 @@ function buildApiDocs() {
         display: `GET ${historyDirectUrl}`,
         refresh_url: historyRefreshUrl,
         refresh_display: `GET ${historyRefreshUrl}`,
+        compact_url: historyCompactUrl,
+        compact_display: `GET ${historyCompactUrl}`,
         token_required: true,
-        note: "Endpoint này trả thẳng JSON lịch sử theo format transactionInfos, không bọc ok/data. Response nhanh nhờ cache MongoDB ngắn hạn.",
+        note: "Endpoint này trả thẳng JSON lịch sử theo format transactionInfos, không bọc ok/data. Mặc định JSON xuống dòng dễ đọc; thêm ?compact=1 nếu muốn một dòng.",
         sample_response: historySample,
       },
       transaction_history_10_api: {
