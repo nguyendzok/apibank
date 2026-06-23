@@ -24,6 +24,7 @@ const API_KEY = "mbbank_api_key";
 const ACTIVE_TOKEN_KEY = "mbbank_active_token";
 const TELEGRAM_TOKEN_KEY = "mbbank_telegram_session";
 const TELEGRAM_USER_KEY = "mbbank_telegram_user";
+const PUBLIC_TOKEN_RE = /^[A-Z2-9]{10}$/;
 
 let telegramUser = null;
 let sessionsCache = [];
@@ -33,6 +34,10 @@ let activeMbbankSession = null;
 
 apiKeyInput.value = localStorage.getItem(API_KEY) || "";
 tokenInput.value = localStorage.getItem(ACTIVE_TOKEN_KEY) || "";
+if (tokenInput.value && !PUBLIC_TOKEN_RE.test(tokenInput.value.trim())) {
+  tokenInput.value = "";
+  localStorage.removeItem(ACTIVE_TOKEN_KEY);
+}
 
 function value(id) {
   return document.querySelector(`#${id}`).value.trim();
@@ -97,6 +102,10 @@ function apiHeaders(json = true) {
 
 function renderJson(data) {
   output.textContent = JSON.stringify(data, null, 2);
+}
+
+function isPublicToken(token) {
+  return PUBLIC_TOKEN_RE.test(String(token || "").trim());
 }
 
 function setBusy(isBusy) {
@@ -529,21 +538,32 @@ function activeToken() {
   return tokenInput.value.trim();
 }
 
-async function checkBalance() {
+function checkedActionToken() {
   const token = activeToken();
   if (!token) {
     renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa chọn token MBBank." } });
-    return;
+    return "";
   }
+  if (!isPublicToken(token)) {
+    renderJson({ ok: false, error: { type: "ValidationError", message: "Token phải là 10 ký tự của phiên MB đã lưu." } });
+    return "";
+  }
+  if (activeMbbankSession?.token && activeMbbankSession.token !== token) {
+    renderJson({ ok: false, error: { type: "ValidationError", message: "Token không khớp với phiên tài khoản MB đang chọn." } });
+    return "";
+  }
+  return token;
+}
+
+async function checkBalance() {
+  const token = checkedActionToken();
+  if (!token) return;
   await requestJson(`/api/balance?token=${encodeURIComponent(token)}`);
 }
 
 async function checkTransactionHistory() {
-  const token = activeToken();
-  if (!token) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa chọn token MBBank." } });
-    return;
-  }
+  const token = checkedActionToken();
+  if (!token) return;
   await requestJson(`/api/transaction-history?limit=10&token=${encodeURIComponent(token)}`);
 }
 
@@ -553,16 +573,146 @@ async function loadHealth() {
   healthStatus.classList.toggle("ok", Boolean(data?.ok));
 }
 
+function buildApiDocs() {
+  const baseUrl = window.location.origin;
+  const token = activeToken() || "ABCD2345EF";
+  const withToken = (path) => `${baseUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  return {
+    ok: true,
+    action: "api.docs",
+    base_url: baseUrl,
+    token: {
+      format: "10 ký tự",
+      current: token,
+      note: "Token là token công khai của từng phiên MB đã lưu. Mỗi token gắn với đúng một tài khoản MB đã chọn.",
+    },
+    polling: {
+      enabled: false,
+      note: "Web không tự check mỗi 5 giây. API chỉ chạy khi bạn bấm nút hoặc gọi link có token hợp lệ.",
+    },
+    endpoints: {
+      health: {
+        method: "GET",
+        url: `${baseUrl}/api/health`,
+        token_required: false,
+        sample_response: { ok: true, action: "health", data: { service: "MBBank API Token Gateway" } },
+      },
+      accounts: {
+        method: "POST",
+        url: `${baseUrl}/api/accounts`,
+        token_required: false,
+        body: {
+          mode: "real",
+          bank: "MB",
+          username: "TEN_DANG_NHAP_MB",
+          password: "MAT_KHAU_MB",
+          timeout: 25,
+          retry_times: 6,
+        },
+        sample_response: {
+          ok: true,
+          action: "accounts",
+          data: {
+            accounts: [
+              { account_no: "0123456789", account_name: "NGUYEN VAN A", currency: "VND", balance: "12500000" },
+            ],
+          },
+        },
+      },
+      create_session: {
+        method: "POST",
+        url: `${baseUrl}/api/session`,
+        token_required: false,
+        auth_required: "Telegram session",
+        headers: { Authorization: "Bearer <telegram_session>", "X-Telegram-Session": "<telegram_session>" },
+        body: {
+          mode: "real",
+          bank: "MB",
+          username: "TEN_DANG_NHAP_MB",
+          password: "MAT_KHAU_MB",
+          account_no: "0123456789",
+          ttl_days: 30,
+          timeout: 25,
+          retry_times: 6,
+        },
+        sample_response: {
+          ok: true,
+          action: "session.create",
+          data: {
+            token: "ABCD2345EF",
+            token_type: "MBBANK_PUBLIC_TOKEN",
+            token_length: 10,
+            session: { bank: "MB", account_no: "0123456789", account_name: "NGUYEN VAN A" },
+          },
+        },
+      },
+      session_info: {
+        method: "GET",
+        url: withToken("/api/session/info"),
+        token_required: true,
+        sample_response: { ok: true, action: "session.info", data: { bank: "MB", account_no: "0123456789" } },
+      },
+      balance: {
+        method: "GET",
+        url: withToken("/api/balance"),
+        token_required: true,
+        sample_response: {
+          ok: true,
+          action: "balance",
+          data: { selectedAccount: { account_no: "0123456789", balance: "12500000", currency: "VND" } },
+        },
+      },
+      transaction_history_10: {
+        method: "GET",
+        url: withToken("/api/transaction-history?limit=10"),
+        token_required: true,
+        sample_response: {
+          ok: true,
+          action: "transaction_history",
+          data: {
+            limit: 10,
+            accountNo: "0123456789",
+            transactionHistoryList: [
+              { transactionDate: "23/06/2026 13:00:00", creditAmount: "250000", debitAmount: "0", description: "..." },
+            ],
+          },
+        },
+      },
+      userinfo: {
+        method: "GET",
+        url: withToken("/api/userinfo"),
+        token_required: true,
+      },
+      cards: {
+        method: "GET",
+        url: withToken("/api/cards"),
+        token_required: true,
+      },
+      savings: {
+        method: "GET",
+        url: withToken("/api/savings"),
+        token_required: true,
+      },
+      loans: {
+        method: "GET",
+        url: withToken("/api/loans"),
+        token_required: true,
+      },
+    },
+    headers: {
+      optional_api_key: "X-API-Key: <MBBANK_WEB_API_KEY nếu server bật>",
+      token_header_alternative: "X-MBBank-Token: <token 10 ký tự>",
+    },
+  };
+}
+
 checkTelegramButton.addEventListener("click", () => checkTelegram(true));
 logoutTelegramButton.addEventListener("click", logoutTelegram);
 document.querySelector("#checkAccounts").addEventListener("click", checkMbbankAccounts);
 document.querySelector("#createToken").addEventListener("click", createMbbankToken);
 document.querySelector("#sessionInfo").addEventListener("click", async () => {
-  const token = tokenInput.value.trim();
-  if (!token) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa có token." } });
-    return;
-  }
+  const token = checkedActionToken();
+  if (!token) return;
   await requestJson(`/api/session/info?token=${encodeURIComponent(token)}`);
 });
 document.querySelector("#checkBalance").addEventListener("click", checkBalance);
@@ -577,6 +727,7 @@ document.querySelector("#newMbbankSession").addEventListener("click", () => {
 document.querySelector("#copyToken").addEventListener("click", async () => navigator.clipboard.writeText(tokenInput.value.trim()));
 document.querySelector("#loadSessions").addEventListener("click", () => loadRemoteSessions(true));
 document.querySelector("#revokeSession").addEventListener("click", revokeSession);
+document.querySelector("#apiDocs").addEventListener("click", () => renderJson(buildApiDocs()));
 document.querySelector("#copyJson").addEventListener("click", async () => navigator.clipboard.writeText(output.textContent));
 
 savedSessions.addEventListener("change", () => {
@@ -585,7 +736,15 @@ savedSessions.addEventListener("change", () => {
 });
 
 apiKeyInput.addEventListener("input", () => localStorage.setItem(API_KEY, value("apiKey")));
-tokenInput.addEventListener("input", () => localStorage.setItem(ACTIVE_TOKEN_KEY, tokenInput.value.trim()));
+tokenInput.addEventListener("input", () => {
+  const token = tokenInput.value.trim().toUpperCase();
+  tokenInput.value = token;
+  if (token && isPublicToken(token)) {
+    localStorage.setItem(ACTIVE_TOKEN_KEY, token);
+  } else {
+    localStorage.removeItem(ACTIVE_TOKEN_KEY);
+  }
+});
 ["username", "password"].forEach((id) => {
   document.querySelector(`#${id}`).addEventListener("input", () => renderAccountOptions([], "Bấm kiểm tra tài khoản trước"));
 });

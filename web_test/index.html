@@ -132,7 +132,7 @@
 
             <label>
               <span>Token hiện tại</span>
-              <textarea id="token" rows="4" spellcheck="false" placeholder="Token sẽ hiện sau khi tạo hoặc chọn phiên"></textarea>
+              <input id="token" spellcheck="false" placeholder="Token 10 ký tự" />
             </label>
           </section>
         </aside>
@@ -185,7 +185,10 @@
                 <span class="eyebrow">System</span>
                 <h2>JSON hệ thống</h2>
               </div>
-              <button id="copyJson">Copy JSON</button>
+              <div class="card-actions">
+                <button id="apiDocs">Tài liệu API</button>
+                <button id="copyJson">Copy JSON</button>
+              </div>
             </div>
             <pre id="jsonOutput">{}</pre>
           </section>

@@ -111,9 +111,13 @@ SUPPORTED_BANKS = {
 
 TOKEN_VERSION = 1
 DEFAULT_TOKEN_TTL_DAYS = 30
+PUBLIC_TOKEN_LENGTH = 10
+PUBLIC_TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s]+")
 TELEGRAM_AUTH_MAX_AGE_SECONDS = 24 * 60 * 60
 TELEGRAM_LOGIN_CODE_TTL_SECONDS = 5 * 60
+PUBLIC_TOKEN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+PUBLIC_TOKEN_LENGTH = 10
 
 
 def now_iso() -> str:
@@ -244,6 +248,7 @@ def ensure_mongo_indexes() -> None:
         db.telegram_users.create_index([("sessionTokenHash", ASCENDING)])
         db.mbbank_sessions.create_index([("telegramId", ASCENDING), ("createdAt", DESCENDING)])
         db.mbbank_sessions.create_index([("tokenHash", ASCENDING)], unique=True)
+        db.mbbank_sessions.create_index([("publicTokenHash", ASCENDING)], unique=True, sparse=True)
         db.mbbank_sessions.create_index([("expiresAt", ASCENDING)])
         db.telegram_login_codes.create_index([("code", ASCENDING)], unique=True)
         db.telegram_login_codes.create_index([("status", ASCENDING)])
@@ -258,6 +263,18 @@ def hash_text(value: str) -> str:
 
 def new_session_token() -> str:
     return secrets.token_urlsafe(32)
+
+
+def new_public_token() -> str:
+    return "".join(secrets.choice(PUBLIC_TOKEN_ALPHABET) for _ in range(PUBLIC_TOKEN_LENGTH))
+
+
+def create_unique_public_token(db: Any) -> str:
+    for _ in range(20):
+        token = new_public_token()
+        if db.mbbank_sessions.find_one({"publicTokenHash": hash_text(token)}) is None:
+            return token
+    raise ValueError("Khong tao duoc token ngan duy nhat. Hay thu lai.")
 
 
 def telegram_bot_token() -> str:
@@ -812,6 +829,10 @@ def session_public_info(session: dict[str, Any]) -> dict[str, Any]:
 
 def doc_public_session(doc: dict[str, Any], include_token: bool = False) -> dict[str, Any]:
     session = doc.get("session") if isinstance(doc.get("session"), dict) else {}
+    public_token = str(doc.get("publicToken") or doc.get("shortToken") or "")
+    if not public_token:
+        legacy_token = str(doc.get("encryptedToken") or doc.get("token") or "")
+        public_token = legacy_token if len(legacy_token) == PUBLIC_TOKEN_LENGTH else ""
     payload = {
         "session_id": str(doc.get("_id") or doc.get("sessionId") or ""),
         "bank": doc.get("bank") or session.get("bank"),
@@ -827,13 +848,35 @@ def doc_public_session(doc: dict[str, Any], include_token: bool = False) -> dict
         "session": session,
     }
     if include_token:
-        payload["token"] = doc.get("token", "")
+        payload["token"] = public_token
     return payload
+
+
+def ensure_public_token_for_doc(db: Any, doc: dict[str, Any]) -> dict[str, Any]:
+    public_token = str(doc.get("publicToken") or "")
+    if public_token and len(public_token) == PUBLIC_TOKEN_LENGTH:
+        return doc
+    encrypted_token = str(doc.get("encryptedToken") or doc.get("token") or "")
+    if not encrypted_token:
+        return doc
+    public_token = create_unique_public_token(db)
+    update = {
+        "publicToken": public_token,
+        "publicTokenHash": hash_text(public_token),
+        "encryptedToken": encrypted_token,
+        "token": public_token,
+    }
+    db.mbbank_sessions.update_one({"_id": doc.get("_id")}, {"$set": update})
+    updated = doc.copy()
+    updated.update(update)
+    return updated
 
 
 def save_mbbank_session(token: str, session: dict[str, Any], telegram_user: dict[str, Any]) -> dict[str, Any]:
     ensure_mongo_indexes()
     now = mongo_now()
+    db = get_mongo_db()
+    public_token = create_unique_public_token(db)
     expires_at = dt.datetime.fromtimestamp(
         float(session.get("expires_at", time.time())), tz=dt.timezone.utc
     ).replace(tzinfo=None)
@@ -843,7 +886,10 @@ def save_mbbank_session(token: str, session: dict[str, Any], telegram_user: dict
         "telegramId": str(telegram_user.get("telegramId")),
         "telegramUser": sanitize_telegram_user(telegram_user),
         "tokenHash": hash_text(token),
-        "token": token,
+        "encryptedToken": token,
+        "publicToken": public_token,
+        "publicTokenHash": hash_text(public_token),
+        "token": public_token,
         "bank": session.get("bank"),
         "mode": session.get("mode"),
         "accountNo": session.get("account_no"),
@@ -856,7 +902,6 @@ def save_mbbank_session(token: str, session: dict[str, Any], telegram_user: dict
         "lastUsedAt": None,
         "revokedAt": None,
     }
-    db = get_mongo_db()
     db.mbbank_sessions.update_one(
         {"tokenHash": doc["tokenHash"]},
         {"$set": {key: value for key, value in doc.items() if key != "_id"}, "$setOnInsert": {"_id": session_id}},
@@ -877,7 +922,7 @@ def list_mbbank_sessions(telegram_user: dict[str, Any], include_token: bool = Tr
             "expiresAt": {"$gt": now},
         }
     ).sort("createdAt", DESCENDING)
-    return [doc_public_session(doc, include_token=include_token) for doc in docs]
+    return [doc_public_session(ensure_public_token_for_doc(db, doc), include_token=include_token) for doc in docs]
 
 
 def get_saved_mbbank_token(telegram_user: dict[str, Any], session_id: str) -> str:
@@ -894,7 +939,44 @@ def get_saved_mbbank_token(telegram_user: dict[str, Any], session_id: str) -> st
         raise ValueError("Khong tim thay session_id hoac session khong thuoc Telegram nay.")
     if doc.get("expiresAt") and doc["expiresAt"] <= mongo_now():
         raise ValueError("Session da het han. Hay tao token moi.")
-    return str(doc.get("token") or "")
+    doc = ensure_public_token_for_doc(db, doc)
+    return str(doc.get("publicToken") or doc.get("token") or "")
+
+
+def lookup_mbbank_session_by_token(token: str) -> dict[str, Any] | None:
+    if not mongo_enabled() or not token:
+        return None
+    try:
+        ensure_mongo_indexes()
+        db = get_mongo_db()
+        token_hash = hash_text(token)
+        now = mongo_now()
+        doc = db.mbbank_sessions.find_one(
+            {
+                "$or": [{"publicTokenHash": token_hash}, {"tokenHash": token_hash}],
+                "$and": [
+                    {"$or": [{"revokedAt": None}, {"revokedAt": {"$exists": False}}]},
+                    {"$or": [{"expiresAt": {"$gt": now}}, {"expiresAt": {"$exists": False}}]},
+                ],
+            }
+        )
+        if not doc:
+            return None
+        return ensure_public_token_for_doc(db, doc)
+    except Exception:
+        return None
+
+
+def encrypted_token_from_public(token: str) -> tuple[str, dict[str, Any] | None]:
+    doc = lookup_mbbank_session_by_token(token)
+    if doc:
+        encrypted = str(doc.get("encryptedToken") or "")
+        if encrypted:
+            return encrypted, doc_public_session(doc, include_token=True)
+        legacy_token = str(doc.get("token") or "")
+        if legacy_token and len(legacy_token) != PUBLIC_TOKEN_LENGTH:
+            return legacy_token, doc_public_session(doc, include_token=True)
+    return token, None
 
 
 def mark_mbbank_session_used(token: str) -> None:
@@ -902,8 +984,9 @@ def mark_mbbank_session_used(token: str) -> None:
         return
     try:
         ensure_mongo_indexes()
+        token_hash = hash_text(token)
         get_mongo_db().mbbank_sessions.update_one(
-            {"tokenHash": hash_text(token)},
+            {"$or": [{"publicTokenHash": token_hash}, {"tokenHash": token_hash}]},
             {"$set": {"lastUsedAt": mongo_now()}},
         )
     except Exception:
@@ -982,9 +1065,11 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
     saved_session = None
     if telegram_user and mongo_enabled():
         saved_session = save_mbbank_session(token, session, telegram_user)
+    public_token = str((saved_session or {}).get("token") or token)
     return {
-        "token": token,
-        "token_type": "MBBANK_SESSION_TOKEN",
+        "token": public_token,
+        "token_type": "MBBANK_PUBLIC_TOKEN",
+        "token_length": len(public_token),
         "session": session_public_info(session),
         "saved_to_mongo": saved_session is not None,
         "saved_session": saved_session,
@@ -997,8 +1082,8 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
         },
         "endpoints": READ_ONLY_ENDPOINTS,
         "warning": (
-            "Token nay chua thong tin dang nhap da ma hoa. Ai co token co the goi API doc du lieu MB "
-            "cho den khi token het han hoac ban doi MBBANK_TOKEN_SECRET."
+            "Token cong khai 10 ky tu nay tro toi phien MB da luu trong MongoDB. Ai co token co the goi API "
+            "doc du lieu MB cua tai khoan da chon cho den khi token het han hoac bi thu hoi."
         ),
         "secret_configured": secret_is_configured(),
     }
@@ -1007,8 +1092,9 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
 def decode_session_token(token: str) -> dict[str, Any]:
     if not token:
         raise ValueError("Thieu token.")
+    encrypted_token, _token_doc = encrypted_token_from_public(token)
     try:
-        raw = token_cipher().decrypt(token.encode("ascii"))
+        raw = token_cipher().decrypt(encrypted_token.encode("ascii"))
         session = json.loads(raw.decode("utf-8"))
     except (InvalidToken, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Token khong hop le hoac khong dung MBBANK_TOKEN_SECRET.") from exc
