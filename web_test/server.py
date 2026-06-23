@@ -111,13 +111,11 @@ SUPPORTED_BANKS = {
 
 TOKEN_VERSION = 1
 DEFAULT_TOKEN_TTL_DAYS = 30
-PUBLIC_TOKEN_LENGTH = 10
-PUBLIC_TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s]+")
 TELEGRAM_AUTH_MAX_AGE_SECONDS = 24 * 60 * 60
 TELEGRAM_LOGIN_CODE_TTL_SECONDS = 5 * 60
 PUBLIC_TOKEN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-PUBLIC_TOKEN_LENGTH = 10
+PUBLIC_TOKEN_LENGTH = 28
 
 
 def now_iso() -> str:
@@ -1082,7 +1080,7 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
         },
         "endpoints": READ_ONLY_ENDPOINTS,
         "warning": (
-            "Token cong khai 10 ky tu nay tro toi phien MB da luu trong MongoDB. Ai co token co the goi API "
+            f"Token cong khai {PUBLIC_TOKEN_LENGTH} ky tu nay tro toi phien MB da luu trong MongoDB. Ai co token co the goi API "
             "doc du lieu MB cua tai khoan da chon cho den khi token het han hoac bi thu hoi."
         ),
         "secret_configured": secret_is_configured(),

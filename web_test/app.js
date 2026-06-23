@@ -24,7 +24,10 @@ const API_KEY = "mbbank_api_key";
 const ACTIVE_TOKEN_KEY = "mbbank_active_token";
 const TELEGRAM_TOKEN_KEY = "mbbank_telegram_session";
 const TELEGRAM_USER_KEY = "mbbank_telegram_user";
-const PUBLIC_TOKEN_RE = /^[A-Z2-9]{10}$/;
+const PUBLIC_TOKEN_LENGTH = 28;
+const PUBLIC_TOKEN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const PUBLIC_TOKEN_RE = new RegExp(`^[${PUBLIC_TOKEN_ALPHABET}]{${PUBLIC_TOKEN_LENGTH}}$`);
+const SAMPLE_PUBLIC_TOKEN = "MB23456789ABCDEFGHJKLMNPQRST";
 
 let telegramUser = null;
 let sessionsCache = [];
@@ -106,6 +109,10 @@ function renderJson(data) {
 
 function isPublicToken(token) {
   return PUBLIC_TOKEN_RE.test(String(token || "").trim());
+}
+
+function tokenLengthMessage() {
+  return `Token phải là ${PUBLIC_TOKEN_LENGTH} ký tự của phiên MB đã lưu.`;
 }
 
 function setBusy(isBusy) {
@@ -511,6 +518,8 @@ async function loadRemoteSessions(render = true) {
     if (matched) {
       activeMbbankSession = matched;
       savedSessions.value = matched.session_id;
+    } else if (!currentToken && !activeMbbankSession && sessionsCache.length === 1 && sessionsCache[0]?.token) {
+      setActiveMbbankSession(sessionsCache[0], sessionsCache[0].token);
     }
     refreshSessions();
     renderMbbankState();
@@ -545,12 +554,19 @@ function checkedActionToken() {
     return "";
   }
   if (!isPublicToken(token)) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: "Token phải là 10 ký tự của phiên MB đã lưu." } });
+    renderJson({ ok: false, error: { type: "ValidationError", message: tokenLengthMessage() } });
     return "";
   }
-  if (activeMbbankSession?.token && activeMbbankSession.token !== token) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: "Token không khớp với phiên tài khoản MB đang chọn." } });
-    return "";
+  const matched = sessionsCache.find((session) => session.token === token);
+  if (matched && activeMbbankSession?.session_id !== matched.session_id) {
+    activeMbbankSession = matched;
+    savedSessions.value = matched.session_id;
+    renderMbbankState();
+    highlightActiveSessionButton();
+  } else if (activeMbbankSession?.token && activeMbbankSession.token !== token) {
+    activeMbbankSession = null;
+    renderMbbankState();
+    highlightActiveSessionButton();
   }
   return token;
 }
@@ -575,14 +591,14 @@ async function loadHealth() {
 
 function buildApiDocs() {
   const baseUrl = window.location.origin;
-  const token = activeToken() || "ABCD2345EF";
+  const token = activeToken() || SAMPLE_PUBLIC_TOKEN;
   const withToken = (path) => `${baseUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
   return {
     ok: true,
     action: "api.docs",
     base_url: baseUrl,
     token: {
-      format: "10 ký tự",
+      format: `${PUBLIC_TOKEN_LENGTH} ký tự`,
       current: token,
       note: "Token là token công khai của từng phiên MB đã lưu. Mỗi token gắn với đúng một tài khoản MB đã chọn.",
     },
@@ -639,9 +655,9 @@ function buildApiDocs() {
           ok: true,
           action: "session.create",
           data: {
-            token: "ABCD2345EF",
+            token: SAMPLE_PUBLIC_TOKEN,
             token_type: "MBBANK_PUBLIC_TOKEN",
-            token_length: 10,
+            token_length: PUBLIC_TOKEN_LENGTH,
             session: { bank: "MB", account_no: "0123456789", account_name: "NGUYEN VAN A" },
           },
         },
@@ -701,7 +717,7 @@ function buildApiDocs() {
     },
     headers: {
       optional_api_key: "X-API-Key: <MBBANK_WEB_API_KEY nếu server bật>",
-      token_header_alternative: "X-MBBank-Token: <token 10 ký tự>",
+      token_header_alternative: `X-MBBank-Token: <token ${PUBLIC_TOKEN_LENGTH} ký tự>`,
     },
   };
 }
@@ -737,10 +753,15 @@ savedSessions.addEventListener("change", () => {
 
 apiKeyInput.addEventListener("input", () => localStorage.setItem(API_KEY, value("apiKey")));
 tokenInput.addEventListener("input", () => {
-  const token = tokenInput.value.trim().toUpperCase();
+  const token = tokenInput.value.trim();
   tokenInput.value = token;
   if (token && isPublicToken(token)) {
     localStorage.setItem(ACTIVE_TOKEN_KEY, token);
+    const matched = sessionsCache.find((session) => session.token === token);
+    activeMbbankSession = matched || null;
+    if (matched) savedSessions.value = matched.session_id;
+    renderMbbankState();
+    highlightActiveSessionButton();
   } else {
     localStorage.removeItem(ACTIVE_TOKEN_KEY);
   }
