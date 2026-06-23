@@ -21,6 +21,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   position: relative;
   margin: 0;
@@ -220,6 +224,13 @@ p {
   margin-bottom: 14px;
 }
 
+.telegram-user.is-authenticated {
+  border-color: rgba(67, 209, 159, 0.32);
+  background:
+    linear-gradient(135deg, rgba(25, 169, 116, 0.14), rgba(79, 140, 255, 0.08)),
+    rgba(255, 255, 255, 0.035);
+}
+
 .telegram-user strong,
 .telegram-user span {
   display: block;
@@ -247,6 +258,18 @@ p {
   color: #ffffff;
   font-size: 15px;
   font-weight: 900;
+}
+
+.telegram-avatar {
+  width: 52px;
+  height: 52px;
+  display: block;
+  flex: 0 0 auto;
+  border: 1px solid rgba(67, 209, 159, 0.42);
+  border-radius: 8px;
+  object-fit: cover;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 12px 28px rgba(25, 169, 116, 0.2);
 }
 
 .avatar-fallback.is-live {
@@ -297,6 +320,10 @@ p {
   display: grid;
   gap: 12px;
   margin-top: 14px;
+}
+
+.action-row.one {
+  grid-template-columns: 1fr;
 }
 
 .action-row.two {
@@ -412,6 +439,17 @@ button.primary {
   border: 0;
   background: linear-gradient(135deg, var(--accent), var(--blue));
   color: #ffffff;
+}
+
+button.danger {
+  border-color: rgba(251, 92, 122, 0.38);
+  background: linear-gradient(135deg, rgba(251, 92, 122, 0.24), rgba(240, 179, 90, 0.12));
+  color: #ffe8ed;
+}
+
+button.danger:hover {
+  border-color: rgba(251, 92, 122, 0.62);
+  box-shadow: 0 16px 30px rgba(251, 92, 122, 0.16);
 }
 
 button.primary::after {

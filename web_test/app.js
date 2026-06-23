@@ -9,6 +9,9 @@ const telegramHint = document.querySelector("#telegramHint");
 const telegramWidgetHost = document.querySelector("#telegramWidgetHost");
 const botReadyBadge = document.querySelector("#botReadyBadge");
 const sessionTableBody = document.querySelector("#sessionTableBody");
+const telegramCardTitle = document.querySelector("#telegramCardTitle");
+const checkTelegramButton = document.querySelector("#checkTelegram");
+const logoutTelegramButton = document.querySelector("#logoutTelegram");
 
 const API_KEY = "mbbank_api_key";
 const ACTIVE_TOKEN_KEY = "mbbank_active_token";
@@ -89,31 +92,76 @@ function escapeHtml(input) {
     .replaceAll('"', "&quot;");
 }
 
+function safePhotoUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ""));
+    return ["http:", "https:"].includes(parsed.protocol) ? parsed.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function createAvatarFallback(text, live = false) {
+  const avatar = document.createElement("div");
+  avatar.className = live ? "avatar-fallback is-live" : "avatar-fallback";
+  avatar.textContent = initials(text);
+  return avatar;
+}
+
+function createTelegramAvatar(user, displayName) {
+  const photoUrl = safePhotoUrl(user?.photoUrl || user?.photo_url);
+  if (!photoUrl) return createAvatarFallback(displayName, Boolean(user));
+
+  const image = document.createElement("img");
+  image.className = "telegram-avatar";
+  image.src = photoUrl;
+  image.alt = "";
+  image.loading = "lazy";
+  image.referrerPolicy = "no-referrer";
+  image.addEventListener("error", () => {
+    image.replaceWith(createAvatarFallback(displayName, true));
+  });
+  return image;
+}
+
+function renderTelegramUserBox({ title, subtitle, avatar, authenticated = false }) {
+  const text = document.createElement("div");
+  const name = document.createElement("strong");
+  const detail = document.createElement("span");
+  name.textContent = title;
+  detail.textContent = subtitle;
+  text.append(name, detail);
+  telegramUserBox.classList.toggle("is-authenticated", authenticated);
+  telegramUserBox.replaceChildren(avatar, text);
+}
+
 function renderTelegramState() {
   const logged = Boolean(telegramUser);
+  telegramCardTitle.textContent = logged ? "Tài khoản Telegram" : "Đăng nhập Telegram";
   telegramStatus.textContent = logged ? "Telegram API đã xác thực" : "Chưa đăng nhập";
   telegramStatus.classList.toggle("ok", logged);
+  telegramWidgetHost.hidden = logged;
+  logoutTelegramButton.hidden = !logged;
+  checkTelegramButton.hidden = logged;
 
   if (!logged) {
-    telegramUserBox.innerHTML = `
-      <div class="avatar-fallback">TG</div>
-      <div>
-        <strong>Chưa có phiên Telegram</strong>
-        <span>Đăng nhập bằng Telegram Login Widget để lưu phiên hoạt động.</span>
-      </div>
-    `;
+    renderTelegramUserBox({
+      title: "Chưa có phiên Telegram",
+      subtitle: "Đăng nhập bằng Telegram Login Widget để lưu phiên hoạt động.",
+      avatar: createAvatarFallback("TG"),
+    });
     return;
   }
 
   const displayName = [telegramUser.firstName, telegramUser.lastName].filter(Boolean).join(" ")
     || (telegramUser.username ? `@${telegramUser.username}` : telegramUser.telegramId);
-  telegramUserBox.innerHTML = `
-    <div class="avatar-fallback is-live">${initials(displayName)}</div>
-    <div>
-      <strong>${escapeHtml(displayName)}</strong>
-      <span>Telegram API verified · ID ${escapeHtml(telegramUser.telegramId)}</span>
-    </div>
-  `;
+  renderTelegramUserBox({
+    title: displayName,
+    subtitle: `Telegram API verified · ID ${telegramUser.telegramId}`,
+    avatar: createTelegramAvatar(telegramUser, displayName),
+    authenticated: true,
+  });
+  telegramHint.textContent = "Đã đăng nhập Telegram. Nút đăng nhập đã được thay bằng đăng xuất.";
 }
 
 function clearTelegramWidget() {
@@ -125,6 +173,11 @@ function renderTelegramWidget() {
   const ready = Boolean(authConfig.officialLoginReady && authConfig.botUsername);
   botReadyBadge.textContent = ready ? `@${authConfig.botUsername}` : "Thiếu bot";
   botReadyBadge.classList.toggle("ok", ready);
+
+  if (telegramUser) {
+    telegramWidgetHost.hidden = true;
+    return;
+  }
 
   if (!ready) {
     telegramWidgetHost.innerHTML = '<div class="empty-widget">Telegram Login Widget chưa sẵn sàng.</div>';
@@ -185,6 +238,7 @@ async function logoutTelegram() {
   sessionsCache = [];
   refreshSessions();
   renderTelegramState();
+  renderTelegramWidget();
 }
 
 function tokenPayload() {
@@ -270,8 +324,8 @@ async function loadHealth() {
   healthStatus.classList.toggle("ok", Boolean(data?.ok));
 }
 
-document.querySelector("#checkTelegram").addEventListener("click", () => checkTelegram(true));
-document.querySelector("#logoutTelegram").addEventListener("click", logoutTelegram);
+checkTelegramButton.addEventListener("click", () => checkTelegram(true));
+logoutTelegramButton.addEventListener("click", logoutTelegram);
 document.querySelector("#createToken").addEventListener("click", createMbbankToken);
 document.querySelector("#sessionInfo").addEventListener("click", async () => {
   const token = tokenInput.value.trim();

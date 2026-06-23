@@ -28,7 +28,7 @@
             <div class="card-head">
               <div>
                 <span class="eyebrow">Telegram API</span>
-                <h2>Đăng nhập Telegram</h2>
+                <h2 id="telegramCardTitle">Đăng nhập Telegram</h2>
               </div>
               <span class="mini-badge" id="botReadyBadge">Đang tải</span>
             </div>
@@ -47,9 +47,9 @@
               Cần cấu hình TELEGRAM_BOT_TOKEN và bot username để dùng Telegram API.
             </div>
 
-            <div class="action-row two">
+            <div class="action-row one" id="telegramSessionActions">
               <button id="checkTelegram">Kiểm tra phiên</button>
-              <button id="logoutTelegram">Đăng xuất</button>
+              <button class="danger" id="logoutTelegram" hidden>Đăng xuất Telegram</button>
             </div>
           </section>
 
