@@ -17,6 +17,9 @@ dependencies = [
     "mb-capcha-ocr==0.1.6",
     "pydantic==2.13.4",
     "cryptography==49.0.0",
+    "pymongo==4.17.0",
+    "dnspython==2.8.0",
+    "qrcode[pil]==8.2",
 ]
 
 [project.optional-dependencies]
