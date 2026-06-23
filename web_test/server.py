@@ -1,0 +1,2241 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import io
+import json
+import mimetypes
+import os
+import queue
+import re
+import secrets
+import sys
+import threading
+import time
+import traceback
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+import requests
+from cryptography.fernet import Fernet, InvalidToken
+from pymongo import ASCENDING, DESCENDING, MongoClient
+from pymongo.errors import PyMongoError
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+WEB_DIR = Path(__file__).resolve().parent
+
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+
+def load_env_file() -> None:
+    env_path = ROOT_DIR / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_env_file()
+
+import mbbank
+import qrcode
+from mbbank.errors import (
+    BankNotFoundError,
+    CapchaError,
+    CryptoVerifyError,
+    MBBankAPIError,
+    MBBankError,
+)
+from mbbank.modals import AuthListItem
+
+
+TRANSFER_SESSIONS: dict[str, dict[str, Any]] = {}
+TRANSFER_SESSION_TTL_SECONDS = 15 * 60
+WEBHOOK_POLLERS: dict[str, "TransactionPoller"] = {}
+WEBHOOK_POLLERS_LOCK = threading.Lock()
+MONGO_CLIENT: MongoClient | None = None
+MONGO_INDEXES_READY = False
+MONGO_LOCK = threading.RLock()
+TELEGRAM_BOT_IDENTITY_CACHE: dict[str, Any] = {"token": "", "username": "", "error": "", "checked_at": 0.0}
+
+API_ROUTE_ACTIONS = {
+    "/api/balance": "balance",
+    "/api/userinfo": "userinfo",
+    "/api/transaction-history": "transaction_history",
+    "/api/cards": "card_list",
+    "/api/savings": "saving_list",
+    "/api/loans": "loan_list",
+    "/api/banks": "bank_list",
+    "/api/beneficiaries": "saved_beneficiary",
+    "/api/account-name": "account_name",
+}
+
+READ_ONLY_ENDPOINTS = {
+    "balance": "/api/balance",
+    "userinfo": "/api/userinfo",
+    "transaction_history": "/api/transaction-history",
+    "card_list": "/api/cards",
+    "saving_list": "/api/savings",
+    "loan_list": "/api/loans",
+    "bank_list": "/api/banks",
+    "saved_beneficiary": "/api/beneficiaries",
+    "account_name": "/api/account-name",
+}
+
+SUPPORTED_BANKS = {
+    "MB": {
+        "code": "MB",
+        "name": "MBBank",
+        "display_name": "Ngân hàng Quân đội (MB)",
+        "note": "Repo này chỉ hỗ trợ API MBBank.",
+    }
+}
+
+TOKEN_VERSION = 1
+DEFAULT_TOKEN_TTL_DAYS = 30
+TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s]+")
+TELEGRAM_AUTH_MAX_AGE_SECONDS = 24 * 60 * 60
+TELEGRAM_LOGIN_CODE_TTL_SECONDS = 5 * 60
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def mock_ref(prefix: str = "MOCK") -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:12].upper()}"
+
+
+def qr_data_url(content: str) -> str:
+    image = qrcode.make(content)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def to_jsonable(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if value.__class__.__name__ == "ObjectId":
+        return str(value)
+    if isinstance(value, dict):
+        return {key: to_jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(item) for item in value]
+    if isinstance(value, (dt.date, dt.datetime)):
+        return value.isoformat()
+    return value
+
+
+def response_payload(
+    *,
+    ok: bool,
+    action: str,
+    mode: str,
+    data: Any = None,
+    error: dict[str, Any] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": ok,
+        "mode": mode,
+        "action": action,
+        "timestamp": now_iso(),
+    }
+    if data is not None:
+        payload["data"] = to_jsonable(data)
+    if error is not None:
+        payload["error"] = error
+    if meta is not None:
+        payload["meta"] = meta
+    return payload
+
+
+def configured_api_key() -> str:
+    return os.environ.get("MBBANK_WEB_API_KEY", "").strip()
+
+
+def configured_token_secret() -> str:
+    secret = os.environ.get("MBBANK_TOKEN_SECRET", "").strip()
+    if secret:
+        return secret
+    fallback = configured_api_key()
+    if fallback:
+        return fallback
+    if os.environ.get("VERCEL"):
+        raise ValueError("Thieu env MBBANK_TOKEN_SECRET tren Vercel. Hay tao secret dai va dat trong Project Settings.")
+    return "local-dev-token-secret-change-me"
+
+
+def token_cipher() -> Fernet:
+    digest = hashlib.sha256(configured_token_secret().encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def secret_is_configured() -> bool:
+    return bool(os.environ.get("MBBANK_TOKEN_SECRET", "").strip() or configured_api_key())
+
+
+def configured_mongo_uri() -> str:
+    return os.environ.get("MONGO_URI", "").strip()
+
+
+def configured_mongo_db_name() -> str:
+    env_name = os.environ.get("MONGO_DB_NAME", "").strip()
+    if env_name:
+        return env_name
+    uri = configured_mongo_uri()
+    try:
+        path = urlparse(uri).path.strip("/")
+        if path:
+            return path.split("?")[0]
+    except Exception:
+        pass
+    return "mbbank_gateway"
+
+
+def mongo_enabled() -> bool:
+    return bool(configured_mongo_uri())
+
+
+def get_mongo_client() -> MongoClient:
+    global MONGO_CLIENT
+    uri = configured_mongo_uri()
+    if not uri:
+        raise ValueError("Thieu MONGO_URI. Hay dat MONGO_URI trong .env hoac Vercel Environment Variables.")
+    with MONGO_LOCK:
+        if MONGO_CLIENT is None:
+            MONGO_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=8000, connectTimeoutMS=8000)
+        return MONGO_CLIENT
+
+
+def get_mongo_db() -> Any:
+    return get_mongo_client()[configured_mongo_db_name()]
+
+
+def ensure_mongo_indexes() -> None:
+    global MONGO_INDEXES_READY
+    if MONGO_INDEXES_READY:
+        return
+    with MONGO_LOCK:
+        if MONGO_INDEXES_READY:
+            return
+        db = get_mongo_db()
+        db.telegram_users.create_index([("telegramId", ASCENDING)], unique=True)
+        db.telegram_users.create_index([("sessionTokenHash", ASCENDING)])
+        db.mbbank_sessions.create_index([("telegramId", ASCENDING), ("createdAt", DESCENDING)])
+        db.mbbank_sessions.create_index([("tokenHash", ASCENDING)], unique=True)
+        db.mbbank_sessions.create_index([("expiresAt", ASCENDING)])
+        db.telegram_login_codes.create_index([("code", ASCENDING)], unique=True)
+        db.telegram_login_codes.create_index([("status", ASCENDING)])
+        db.telegram_login_codes.create_index([("expiresAt", ASCENDING)])
+        db.bot_state.create_index([("key", ASCENDING)], unique=True)
+        MONGO_INDEXES_READY = True
+
+
+def hash_text(value: str) -> str:
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
+
+
+def new_session_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def telegram_bot_token() -> str:
+    return (
+        os.environ.get("TELEGRAM_BOT_TOKEN", "")
+        or os.environ.get("BOT_TOKEN", "")
+        or os.environ.get("WEBCHECK_BOT_TOKEN", "")
+    ).strip()
+
+
+def normalize_telegram_bot_username(value: str) -> str:
+    raw = str(value or "").strip()
+    match = re.search(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]{5,32})", raw)
+    if match:
+        raw = match.group(1)
+    return raw.lstrip("@").split("/")[0].split("?")[0].strip()
+
+
+def configured_telegram_bot_username() -> str:
+    return normalize_telegram_bot_username(
+        os.environ.get("TELEGRAM_BOT_USERNAME", "")
+        or os.environ.get("BOT_USERNAME", "")
+        or os.environ.get("TELEGRAM_USERNAME", "")
+        or ""
+    )
+
+
+def is_valid_telegram_bot_username(username: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_]{5,32}", str(username or "")))
+
+
+def get_telegram_bot_config(force_refresh: bool = False) -> dict[str, Any]:
+    token = telegram_bot_token()
+    env_username = configured_telegram_bot_username()
+    if not token:
+        return {
+            "botUsername": env_username,
+            "botConfigError": "Chua cau hinh TELEGRAM_BOT_TOKEN hoac BOT_TOKEN.",
+            "tokenConfigured": False,
+            "officialLoginReady": False,
+            "qrLoginReady": False,
+        }
+    if env_username and not is_valid_telegram_bot_username(env_username):
+        return {
+            "botUsername": env_username,
+            "botConfigError": "TELEGRAM_BOT_USERNAME khong hop le. Chi nhap username bot, bo @.",
+            "tokenConfigured": True,
+            "officialLoginReady": False,
+            "qrLoginReady": False,
+        }
+    if env_username and not force_refresh:
+        return {
+            "botUsername": env_username,
+            "botConfigError": "",
+            "tokenConfigured": True,
+            "officialLoginReady": True,
+            "qrLoginReady": False,
+        }
+
+    now = time.time()
+    if (
+        not force_refresh
+        and TELEGRAM_BOT_IDENTITY_CACHE["token"] == token
+        and now - float(TELEGRAM_BOT_IDENTITY_CACHE.get("checked_at") or 0) < 10 * 60
+    ):
+        username = str(TELEGRAM_BOT_IDENTITY_CACHE.get("username") or "")
+        error = str(TELEGRAM_BOT_IDENTITY_CACHE.get("error") or "")
+        return {
+            "botUsername": username,
+            "botConfigError": error,
+            "tokenConfigured": True,
+            "officialLoginReady": bool(username and not error),
+            "qrLoginReady": False,
+        }
+
+    try:
+        response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=8)
+        data = response.json()
+        username = normalize_telegram_bot_username((data.get("result") or {}).get("username") or "")
+        error = "" if data.get("ok") and username else str(data.get("description") or "Khong lay duoc username bot tu Telegram.")
+    except Exception as exc:
+        username = ""
+        error = str(exc)
+
+    TELEGRAM_BOT_IDENTITY_CACHE.update({"token": token, "username": username, "error": error, "checked_at": now})
+    return {
+        "botUsername": username,
+        "botConfigError": error,
+        "tokenConfigured": True,
+        "officialLoginReady": bool(username and not error),
+        "qrLoginReady": False,
+    }
+
+
+def create_telegram_login_code() -> str:
+    return secrets.token_hex(5).upper()
+
+
+def safe_compare_text(left: str, right: str) -> bool:
+    left_bytes = str(left or "").encode("utf-8")
+    right_bytes = str(right or "").encode("utf-8")
+    if not left_bytes or len(left_bytes) != len(right_bytes):
+        return False
+    return hmac.compare_digest(left_bytes, right_bytes)
+
+
+def normalize_telegram_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(payload.get("id") or payload.get("telegramId") or "").strip(),
+        "username": str(payload.get("username") or "").strip().lstrip("@"),
+        "first_name": str(payload.get("first_name") or payload.get("firstName") or "").strip(),
+        "last_name": str(payload.get("last_name") or payload.get("lastName") or "").strip(),
+        "photo_url": str(payload.get("photo_url") or payload.get("photoUrl") or "").strip(),
+        "auth_date": str(payload.get("auth_date") or int(time.time())).strip(),
+        "hash": str(payload.get("hash") or "").strip(),
+    }
+
+
+def verify_telegram_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    normalized = normalize_telegram_payload(payload)
+    if not normalized["id"]:
+        raise PermissionError("Thieu Telegram ID.")
+    if payload.get("local_login") is True or payload.get("login_method") == "manual":
+        return normalized, False
+
+    bot_token = telegram_bot_token()
+    if not bot_token:
+        return normalized, False
+    if not normalized["hash"]:
+        raise PermissionError("Thieu chu ky Telegram.")
+
+    auth_date = int(float(normalized.get("auth_date") or 0))
+    if not auth_date or int(time.time()) - auth_date > TELEGRAM_AUTH_MAX_AGE_SECONDS:
+        raise PermissionError("Phien Telegram da het han.")
+
+    data_check_string = "\n".join(
+        f"{key}={value}"
+        for key, value in sorted(normalized.items())
+        if key != "hash" and value not in {"", None}
+    )
+    secret_key = hashlib.sha256(bot_token.encode("utf-8")).digest()
+    expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_hash, normalized["hash"]):
+        raise PermissionError("Chu ky Telegram khong hop le.")
+    return normalized, True
+
+
+def sanitize_telegram_user(user: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not user:
+        return None
+    return {
+        "telegramId": str(user.get("telegramId") or ""),
+        "username": str(user.get("username") or ""),
+        "firstName": str(user.get("firstName") or ""),
+        "lastName": str(user.get("lastName") or ""),
+        "photoUrl": str(user.get("photoUrl") or ""),
+        "verified": bool(user.get("verified")),
+    }
+
+
+def save_telegram_session(normalized: dict[str, Any], verified: bool) -> dict[str, Any]:
+    ensure_mongo_indexes()
+    session_token = new_session_token()
+    now = mongo_now()
+    doc = {
+        "telegramId": normalized["id"],
+        "username": normalized["username"],
+        "firstName": normalized["first_name"],
+        "lastName": normalized["last_name"],
+        "photoUrl": normalized["photo_url"],
+        "verified": verified,
+        "sessionTokenHash": hash_text(session_token),
+        "sessionCreatedAt": now,
+        "lastSeen": now,
+    }
+    db = get_mongo_db()
+    db.telegram_users.update_one(
+        {"telegramId": normalized["id"]},
+        {"$set": doc, "$setOnInsert": {"createdAt": now}},
+        upsert=True,
+    )
+    saved = db.telegram_users.find_one({"telegramId": normalized["id"]}) or doc
+    return {"token": session_token, "user": sanitize_telegram_user(saved)}
+
+
+def create_telegram_session(payload: dict[str, Any]) -> dict[str, Any]:
+    normalized, verified = verify_telegram_payload(payload)
+    return save_telegram_session(normalized, verified)
+
+
+def create_verified_telegram_session(payload: dict[str, Any]) -> dict[str, Any]:
+    normalized, verified = verify_telegram_payload(payload)
+    if not verified:
+        raise PermissionError("Chi chap nhan dang nhap Telegram API co chu ky hop le.")
+    return save_telegram_session(normalized, True)
+
+
+def create_telegram_session_from_bot_user(user: dict[str, Any]) -> dict[str, Any]:
+    normalized = {
+        "id": str(user.get("id") or ""),
+        "username": str(user.get("username") or "").strip().lstrip("@"),
+        "first_name": str(user.get("first_name") or "").strip(),
+        "last_name": str(user.get("last_name") or "").strip(),
+        "photo_url": "",
+        "auth_date": str(int(time.time())),
+        "hash": "",
+    }
+    if not normalized["id"]:
+        raise PermissionError("Telegram Bot API khong tra user id.")
+    return save_telegram_session(normalized, True)
+
+
+def telegram_session_token_from_request(parsed: Any, body: dict[str, Any], headers: Any) -> str:
+    params = query_params(parsed)
+    auth_header = str(headers.get("Authorization", "") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return str(
+        headers.get("X-Telegram-Session", "")
+        or headers.get("X-Telegram-Token", "")
+        or body.get("telegram_session")
+        or body.get("telegramToken")
+        or params.get("telegram_session")
+        or params.get("telegramToken")
+        or ""
+    ).strip()
+
+
+def get_telegram_user_from_request(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any] | None:
+    if not mongo_enabled():
+        return None
+    token = telegram_session_token_from_request(parsed, body, headers)
+    if not token:
+        return None
+    ensure_mongo_indexes()
+    db = get_mongo_db()
+    user = db.telegram_users.find_one({"sessionTokenHash": hash_text(token)})
+    if not user:
+        return None
+    db.telegram_users.update_one({"_id": user["_id"]}, {"$set": {"lastSeen": mongo_now()}})
+    return user
+
+
+def require_telegram_user(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any]:
+    user = get_telegram_user_from_request(parsed, body, headers)
+    if not user:
+        raise PermissionError("Vui long dang nhap Telegram truoc.")
+    return user
+
+
+def require_verified_telegram_user(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any]:
+    user = require_telegram_user(parsed, body, headers)
+    if not user.get("verified"):
+        raise PermissionError("Phien Telegram cu/local khong hop le. Hay dang nhap bang Telegram API.")
+    return user
+
+
+def create_telegram_qr_login() -> dict[str, Any]:
+    ensure_mongo_indexes()
+    bot_config = get_telegram_bot_config()
+    if not bot_config.get("qrLoginReady"):
+        raise ValueError(bot_config.get("botConfigError") or "Chua cau hinh Telegram Bot API.")
+
+    code = create_telegram_login_code()
+    deep_link = f"https://t.me/{bot_config['botUsername']}?start=login_{code}"
+    now = mongo_now()
+    expires_at = now + dt.timedelta(seconds=TELEGRAM_LOGIN_CODE_TTL_SECONDS)
+    get_mongo_db().telegram_login_codes.insert_one(
+        {
+            "code": code,
+            "status": "pending",
+            "createdAt": now,
+            "expiresAt": expires_at,
+            "usedAt": None,
+            "telegramId": "",
+            "username": "",
+            "firstName": "",
+            "lastName": "",
+            "sessionToken": "",
+            "updateId": None,
+        }
+    )
+    return {
+        "code": code,
+        "deepLink": deep_link,
+        "qrDataUrl": qr_data_url(deep_link),
+        "expiresIn": TELEGRAM_LOGIN_CODE_TTL_SECONDS,
+        "botUsername": bot_config["botUsername"],
+    }
+
+
+def extract_telegram_login_code(text: str) -> str:
+    match = re.search(r"(?:^|\s|_)login_([A-Fa-f0-9]{10})\b", str(text or ""))
+    if not match:
+        return ""
+    return match.group(1).upper()
+
+
+def send_telegram_bot_message(chat_id: Any, text: str) -> None:
+    token = telegram_bot_token()
+    if not token or not chat_id:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": text},
+            timeout=8,
+        )
+    except Exception:
+        pass
+
+
+def sync_telegram_bot_updates() -> dict[str, Any]:
+    ensure_mongo_indexes()
+    token = telegram_bot_token()
+    if not token:
+        raise ValueError("Chua cau hinh TELEGRAM_BOT_TOKEN hoac BOT_TOKEN.")
+    db = get_mongo_db()
+    state = db.bot_state.find_one({"key": "telegram_update_offset"}) or {}
+    offset = int(((state.get("value") or {}) if isinstance(state.get("value"), dict) else {}).get("offset") or 0)
+    params = {"timeout": 0, "limit": 100}
+    if offset:
+        params["offset"] = offset
+    response = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", params=params, timeout=10)
+    data = response.json()
+    if not data.get("ok") and "webhook" in str(data.get("description") or "").lower():
+        requests.get(
+            f"https://api.telegram.org/bot{token}/deleteWebhook",
+            params={"drop_pending_updates": "false"},
+            timeout=8,
+        )
+        response = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", params=params, timeout=10)
+        data = response.json()
+    if not data.get("ok"):
+        raise ValueError(str(data.get("description") or "Telegram getUpdates failed."))
+
+    processed = 0
+    confirmed = 0
+    max_update_id = offset - 1 if offset else -1
+    for update in data.get("result") or []:
+        update_id = int(update.get("update_id") or 0)
+        max_update_id = max(max_update_id, update_id)
+        message = update.get("message") or update.get("edited_message") or {}
+        text = str(message.get("text") or "")
+        login_code = extract_telegram_login_code(text)
+        sender = message.get("from") or {}
+        if not login_code or not sender:
+            continue
+        processed += 1
+        login_doc = db.telegram_login_codes.find_one({"code": login_code})
+        if not login_doc:
+            continue
+        if login_doc.get("status") == "confirmed":
+            continue
+        if login_doc.get("expiresAt") and login_doc["expiresAt"] <= mongo_now():
+            db.telegram_login_codes.update_one({"code": login_code}, {"$set": {"status": "expired"}})
+            continue
+        session = create_telegram_session_from_bot_user(sender)
+        user = session["user"] or {}
+        db.telegram_login_codes.update_one(
+            {"code": login_code},
+            {
+                "$set": {
+                    "status": "confirmed",
+                    "telegramId": user.get("telegramId") or str(sender.get("id") or ""),
+                    "username": user.get("username") or str(sender.get("username") or ""),
+                    "firstName": user.get("firstName") or str(sender.get("first_name") or ""),
+                    "lastName": user.get("lastName") or str(sender.get("last_name") or ""),
+                    "sessionToken": session["token"],
+                    "updateId": update_id,
+                    "usedAt": mongo_now(),
+                }
+            },
+        )
+        send_telegram_bot_message(
+            (message.get("chat") or {}).get("id") or sender.get("id"),
+            "Dang nhap MBBank API Gateway thanh cong. Ban co the quay lai web.",
+        )
+        confirmed += 1
+
+    if max_update_id >= 0:
+        db.bot_state.update_one(
+            {"key": "telegram_update_offset"},
+            {"$set": {"value": {"offset": max_update_id + 1}, "updatedAt": mongo_now()}},
+            upsert=True,
+        )
+    return {"processed": processed, "confirmed": confirmed, "next_offset": max_update_id + 1 if max_update_id >= 0 else offset}
+
+
+def telegram_qr_status(code: str) -> dict[str, Any]:
+    ensure_mongo_indexes()
+    code = str(code or "").strip().upper()
+    if not code:
+        raise ValueError("Thieu ma QR Telegram.")
+    sync_meta = sync_telegram_bot_updates()
+    db = get_mongo_db()
+    doc = db.telegram_login_codes.find_one({"code": code})
+    if not doc:
+        raise ValueError("Ma QR Telegram khong ton tai.")
+    if doc.get("status") == "pending" and doc.get("expiresAt") and doc["expiresAt"] <= mongo_now():
+        db.telegram_login_codes.update_one({"code": code}, {"$set": {"status": "expired"}})
+        doc["status"] = "expired"
+    if doc.get("status") == "confirmed" and doc.get("sessionToken"):
+        return {
+            "status": "confirmed",
+            "token": doc.get("sessionToken"),
+            "user": sanitize_telegram_user(
+                {
+                    "telegramId": doc.get("telegramId"),
+                    "username": doc.get("username"),
+                    "firstName": doc.get("firstName"),
+                    "lastName": doc.get("lastName"),
+                    "photoUrl": "",
+                    "verified": True,
+                }
+            ),
+            "sync": sync_meta,
+        }
+    return {"status": doc.get("status") or "pending", "sync": sync_meta}
+
+
+def mask_value(value: str) -> str:
+    value = str(value or "")
+    if len(value) <= 4:
+        return "*" * len(value)
+    return f"{value[:2]}{'*' * max(4, len(value) - 4)}{value[-2:]}"
+
+
+def epoch_to_iso(timestamp: float) -> str:
+    return dt.datetime.fromtimestamp(timestamp, tz=dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def mongo_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
+def normalize_bank(body: dict[str, Any]) -> str:
+    bank = str(body.get("bank") or body.get("bank_code") or "MB").strip().upper()
+    if bank not in SUPPORTED_BANKS:
+        supported = ", ".join(SUPPORTED_BANKS)
+        raise ValueError(f"Chua ho tro ngan hang {bank}. Hien tai chi ho tro: {supported}.")
+    return bank
+
+
+def session_public_info(session: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "version": session.get("v"),
+        "mode": session.get("mode"),
+        "bank": session.get("bank"),
+        "bank_info": SUPPORTED_BANKS.get(str(session.get("bank") or "MB"), SUPPORTED_BANKS["MB"]),
+        "username_masked": mask_value(str(session.get("username") or "")),
+        "timeout": session.get("timeout"),
+        "retry_times": session.get("retry_times"),
+        "created_at": epoch_to_iso(float(session.get("created_at", time.time()))),
+        "expires_at": epoch_to_iso(float(session.get("expires_at", time.time()))),
+    }
+
+
+def doc_public_session(doc: dict[str, Any], include_token: bool = False) -> dict[str, Any]:
+    session = doc.get("session") if isinstance(doc.get("session"), dict) else {}
+    payload = {
+        "session_id": str(doc.get("_id") or doc.get("sessionId") or ""),
+        "bank": doc.get("bank") or session.get("bank"),
+        "mode": doc.get("mode") or session.get("mode"),
+        "username_masked": doc.get("usernameMasked") or session.get("username_masked"),
+        "created_at": to_jsonable(doc.get("createdAt")),
+        "expires_at": to_jsonable(doc.get("expiresAt")),
+        "last_used_at": to_jsonable(doc.get("lastUsedAt")),
+        "revoked_at": to_jsonable(doc.get("revokedAt")),
+        "session": session,
+    }
+    if include_token:
+        payload["token"] = doc.get("token", "")
+    return payload
+
+
+def save_mbbank_session(token: str, session: dict[str, Any], telegram_user: dict[str, Any]) -> dict[str, Any]:
+    ensure_mongo_indexes()
+    now = mongo_now()
+    expires_at = dt.datetime.fromtimestamp(
+        float(session.get("expires_at", time.time())), tz=dt.timezone.utc
+    ).replace(tzinfo=None)
+    session_id = f"MB-{uuid.uuid4().hex[:16].upper()}"
+    doc = {
+        "_id": session_id,
+        "telegramId": str(telegram_user.get("telegramId")),
+        "telegramUser": sanitize_telegram_user(telegram_user),
+        "tokenHash": hash_text(token),
+        "token": token,
+        "bank": session.get("bank"),
+        "mode": session.get("mode"),
+        "usernameMasked": mask_value(str(session.get("username") or "")),
+        "session": session_public_info(session),
+        "createdAt": now,
+        "expiresAt": expires_at,
+        "lastUsedAt": None,
+        "revokedAt": None,
+    }
+    db = get_mongo_db()
+    db.mbbank_sessions.update_one(
+        {"tokenHash": doc["tokenHash"]},
+        {"$set": {key: value for key, value in doc.items() if key != "_id"}, "$setOnInsert": {"_id": session_id}},
+        upsert=True,
+    )
+    saved = db.mbbank_sessions.find_one({"tokenHash": doc["tokenHash"]}) or doc
+    return doc_public_session(saved, include_token=True)
+
+
+def list_mbbank_sessions(telegram_user: dict[str, Any], include_token: bool = True) -> list[dict[str, Any]]:
+    ensure_mongo_indexes()
+    now = mongo_now()
+    db = get_mongo_db()
+    docs = db.mbbank_sessions.find(
+        {
+            "telegramId": str(telegram_user.get("telegramId")),
+            "$or": [{"revokedAt": None}, {"revokedAt": {"$exists": False}}],
+            "expiresAt": {"$gt": now},
+        }
+    ).sort("createdAt", DESCENDING)
+    return [doc_public_session(doc, include_token=include_token) for doc in docs]
+
+
+def get_saved_mbbank_token(telegram_user: dict[str, Any], session_id: str) -> str:
+    ensure_mongo_indexes()
+    db = get_mongo_db()
+    doc = db.mbbank_sessions.find_one(
+        {
+            "_id": session_id,
+            "telegramId": str(telegram_user.get("telegramId")),
+            "$or": [{"revokedAt": None}, {"revokedAt": {"$exists": False}}],
+        }
+    )
+    if not doc:
+        raise ValueError("Khong tim thay session_id hoac session khong thuoc Telegram nay.")
+    if doc.get("expiresAt") and doc["expiresAt"] <= mongo_now():
+        raise ValueError("Session da het han. Hay tao token moi.")
+    return str(doc.get("token") or "")
+
+
+def mark_mbbank_session_used(token: str) -> None:
+    if not mongo_enabled() or not token:
+        return
+    try:
+        ensure_mongo_indexes()
+        get_mongo_db().mbbank_sessions.update_one(
+            {"tokenHash": hash_text(token)},
+            {"$set": {"lastUsedAt": mongo_now()}},
+        )
+    except Exception:
+        pass
+
+
+def revoke_mbbank_session(telegram_user: dict[str, Any], session_id: str) -> dict[str, Any]:
+    ensure_mongo_indexes()
+    db = get_mongo_db()
+    result = db.mbbank_sessions.update_one(
+        {"_id": session_id, "telegramId": str(telegram_user.get("telegramId"))},
+        {"$set": {"revokedAt": mongo_now()}},
+    )
+    if result.matched_count == 0:
+        raise ValueError("Khong tim thay session_id de thu hoi.")
+    return {"session_id": session_id, "revoked": True}
+
+
+def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | None = None) -> dict[str, Any]:
+    mode = str(body.get("mode") or "real").lower()
+    if mode not in {"mock", "real"}:
+        raise ValueError("mode chi nhan 'mock' hoac 'real'.")
+    bank = normalize_bank(body)
+    username = require_text(body, "username", "ten dang nhap")
+    password = str(body.get("password") or "")
+    if mode == "real" and not password:
+        raise ValueError("Thieu mat khau de tao token API that.")
+    ttl_days = read_int(body, "ttl_days", default=DEFAULT_TOKEN_TTL_DAYS, minimum=1, maximum=365)
+    created_at = time.time()
+    session = {
+        "v": TOKEN_VERSION,
+        "mode": mode,
+        "bank": bank,
+        "username": username,
+        "password": password,
+        "timeout": read_float(body, "timeout", default=25.0, minimum=5.0, maximum=120.0),
+        "retry_times": read_int(body, "retry_times", default=6, minimum=1, maximum=30),
+        "created_at": created_at,
+        "expires_at": created_at + ttl_days * 24 * 60 * 60,
+    }
+
+    validation: dict[str, Any] | None = None
+    validate = bool(body.get("validate", mode == "real"))
+    if validate and mode == "real":
+        balance = real_action("balance", session)
+        balance_json = to_jsonable(balance)
+        accounts = balance_json.get("acct_list") if isinstance(balance_json, dict) else None
+        validation = {
+            "ok": True,
+            "action": "balance",
+            "account_count": len(accounts) if isinstance(accounts, list) else None,
+            "first_account": accounts[0].get("acctNo") if isinstance(accounts, list) and accounts else None,
+        }
+
+    raw = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    token = token_cipher().encrypt(raw).decode("ascii")
+    saved_session = None
+    if telegram_user and mongo_enabled():
+        saved_session = save_mbbank_session(token, session, telegram_user)
+    return {
+        "token": token,
+        "token_type": "MBBANK_SESSION_TOKEN",
+        "session": session_public_info(session),
+        "saved_to_mongo": saved_session is not None,
+        "saved_session": saved_session,
+        "validation": validation,
+        "usage": {
+            "header": "X-MBBank-Token: <token>",
+            "query": "/api/balance?token=<token>",
+            "body": {"token": "<token>"},
+        },
+        "endpoints": READ_ONLY_ENDPOINTS,
+        "warning": (
+            "Token nay chua thong tin dang nhap da ma hoa. Ai co token co the goi API doc du lieu MB "
+            "cho den khi token het han hoac ban doi MBBANK_TOKEN_SECRET."
+        ),
+        "secret_configured": secret_is_configured(),
+    }
+
+
+def decode_session_token(token: str) -> dict[str, Any]:
+    if not token:
+        raise ValueError("Thieu token.")
+    try:
+        raw = token_cipher().decrypt(token.encode("ascii"))
+        session = json.loads(raw.decode("utf-8"))
+    except (InvalidToken, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Token khong hop le hoac khong dung MBBANK_TOKEN_SECRET.") from exc
+    if not isinstance(session, dict) or session.get("v") != TOKEN_VERSION:
+        raise ValueError("Token khong dung phien ban ho tro.")
+    if float(session.get("expires_at", 0)) < time.time():
+        raise ValueError("Token da het han. Hay tao token moi.")
+    normalize_bank(session)
+    return session
+
+
+def query_params(parsed: Any) -> dict[str, Any]:
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    return {key: values[-1] if values else "" for key, values in params.items()}
+
+
+def token_from_request(parsed: Any, body: dict[str, Any], headers: Any) -> str:
+    params = query_params(parsed)
+    return str(
+        body.get("token")
+        or params.get("token")
+        or headers.get("X-MBBank-Token", "")
+        or headers.get("X-Session-Token", "")
+        or ""
+    ).strip()
+
+
+def session_id_from_request(parsed: Any, body: dict[str, Any]) -> str:
+    params = query_params(parsed)
+    return str(body.get("session_id") or body.get("sessionId") or params.get("session_id") or params.get("sessionId") or "").strip()
+
+
+def apply_token_session(parsed: Any, body: dict[str, Any], headers: Any) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    token = token_from_request(parsed, body, headers)
+    if not token:
+        session_id = session_id_from_request(parsed, body)
+        if session_id:
+            telegram_user = require_verified_telegram_user(parsed, body, headers)
+            token = get_saved_mbbank_token(telegram_user, session_id)
+    if not token:
+        return body, None
+    session = decode_session_token(token)
+    mark_mbbank_session_used(token)
+    merged = session.copy()
+    for key, value in body.items():
+        if key not in {"username", "password", "token"}:
+            merged[key] = value
+    if not merged.get("mode"):
+        merged["mode"] = "real"
+    return merged, session_public_info(session)
+
+
+def request_body_from_query(parsed: Any) -> dict[str, Any]:
+    return query_params(parsed)
+
+
+def require_text(body: dict[str, Any], key: str, label: str) -> str:
+    value = str(body.get(key, "")).strip()
+    if not value:
+        raise ValueError(f"Thieu {label}.")
+    return value
+
+
+def read_int(body: dict[str, Any], key: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(body.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def read_float(body: dict[str, Any], key: str, default: float, minimum: float, maximum: float) -> float:
+    try:
+        value = float(body.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def make_client(body: dict[str, Any]) -> mbbank.MBBank:
+    username = require_text(body, "username", "ten dang nhap")
+    password = require_text(body, "password", "mat khau")
+    retry_times = read_int(body, "retry_times", default=6, minimum=1, maximum=30)
+    timeout = read_float(body, "timeout", default=25.0, minimum=5.0, maximum=120.0)
+    return mbbank.MBBank(
+        username=username,
+        password=password,
+        retry_times=retry_times,
+        timeout=timeout,
+    )
+
+
+def make_transfer_context(
+    mb: mbbank.MBBank,
+    *,
+    src_account: str,
+    dest_account: str,
+    bank_code: str,
+    amount: int,
+    message: str,
+) -> Any:
+    make_transfer = getattr(mb, "makeTransfer", None)
+    if make_transfer is None:
+        make_transfer = getattr(mb, "makeTransferAccountToAccount", None)
+    if make_transfer is None:
+        raise MBBankError("Thu vien mbbank hien tai khong co ham tao lenh chuyen tien.")
+    return make_transfer(
+        src_account=src_account,
+        dest_account=dest_account,
+        bank_code=bank_code,
+        amount=amount,
+        message=message,
+    )
+
+
+def mock_account(username: str = "0123456789") -> dict[str, Any]:
+    return {
+        "hostCustId": "MOCK-CUST-001",
+        "acctNo": username or "0123456789",
+        "acctAlias": "Tai khoan thanh toan",
+        "acctNm": "NGUYEN VAN A",
+        "acctTypCd": "CA",
+        "ccyCd": "VND",
+        "currentBalance": "12500000",
+        "cardNumber": None,
+        "cardProduct": None,
+        "isCard": "N",
+        "cardType": None,
+        "category": "DDA",
+        "cardCreditLimit": None,
+        "isDefault": "Y",
+        "subCategory": "NORMAL",
+        "t24AccountType": "1001",
+        "authorizationBalance": "12500000",
+        "authorizationLmtBalance": "12500000",
+        "isPostpaidQr": "N",
+    }
+
+
+def mock_balance(body: dict[str, Any]) -> dict[str, Any]:
+    username = str(body.get("username") or "0123456789").strip()
+    return {
+        "refNo": mock_ref(),
+        "acct_list": [mock_account(username)],
+        "internationalAcctList": [],
+        "totalBalanceEquivalent": "12500000",
+        "currencyEquivalent": "VND",
+    }
+
+
+def mock_userinfo(body: dict[str, Any]) -> dict[str, Any]:
+    username = str(body.get("username") or "demo_user").strip()
+    return {
+        "refNo": mock_ref(),
+        "cust": {
+            "id": "MOCK-CUST-001",
+            "nm": "NGUYEN VAN A",
+            "mobilePhone": "0900000000",
+            "email": "demo@example.test",
+            "userId": username,
+        },
+        "accounts": [mock_account(username if username.isdigit() else "0123456789")],
+        "note": "Du lieu mock dung de test giao dien, khong phai du lieu ngan hang that.",
+    }
+
+
+def mock_transaction_history(body: dict[str, Any]) -> dict[str, Any]:
+    account_no = str(body.get("accountNo") or body.get("username") or "0123456789").strip()
+    today = dt.datetime.now()
+    return {
+        "refNo": mock_ref(),
+        "transactionHistoryList": [
+            {
+                "postingDate": today.strftime("%d/%m/%Y"),
+                "transactionDate": today.strftime("%d/%m/%Y %H:%M:%S"),
+                "accountNo": account_no,
+                "creditAmount": "250000",
+                "debitAmount": "0",
+                "currency": "VND",
+                "description": "MOCK NAP TIEN TEST API",
+                "addDescription": "Giao dich mock",
+                "availableBalance": "12750000",
+                "beneficiaryAccount": "",
+                "refNo": mock_ref("TXN"),
+                "benAccountName": "",
+                "bankName": "MB",
+                "benAccountNo": "",
+                "dueDate": "",
+                "docId": mock_ref("DOC"),
+                "transactionType": "CREDIT",
+                "pos": "",
+                "tracingType": "",
+            },
+            {
+                "postingDate": (today - dt.timedelta(days=1)).strftime("%d/%m/%Y"),
+                "transactionDate": (today - dt.timedelta(days=1)).strftime("%d/%m/%Y %H:%M:%S"),
+                "accountNo": account_no,
+                "creditAmount": "0",
+                "debitAmount": "100000",
+                "currency": "VND",
+                "description": "MOCK THANH TOAN TEST API",
+                "addDescription": "Giao dich mock",
+                "availableBalance": "12500000",
+                "beneficiaryAccount": "0987654321",
+                "refNo": mock_ref("TXN"),
+                "benAccountName": "CONG TY TEST",
+                "bankName": "MB",
+                "benAccountNo": "0987654321",
+                "dueDate": "",
+                "docId": mock_ref("DOC"),
+                "transactionType": "DEBIT",
+                "pos": "",
+                "tracingType": "",
+            },
+        ],
+    }
+
+
+def mock_card_list() -> dict[str, Any]:
+    return {
+        "refNo": mock_ref(),
+        "cardList": [
+            {
+                "id": 1,
+                "acctNm": "NGUYEN VAN A",
+                "acctNo": "0123456789",
+                "alwOverLmtPerDay": None,
+                "alwOverNoTrxPerDay": None,
+                "billingDt": None,
+                "cardCatCd": "DEBIT",
+                "cardFlag": "PRIMARY",
+                "cardLvl": "CLASSIC",
+                "cardNm": "MB DEBIT MOCK",
+                "cardNo": "970422******1234",
+                "cardPrdCd": "VISA",
+                "cardTyp": "DEBIT",
+                "ccyCd": "VND",
+                "creditLmt": 0,
+                "hostCustId": "MOCK-CUST-001",
+                "isAccsEbanking": "Y",
+                "orgUnitCd": "000",
+                "pmryCardNm": None,
+                "pmryCardNo": None,
+                "prdTypCd": "D",
+                "splmtryFlag": "N",
+                "sts": "ACTIVE",
+                "stsCard": "ACTIVE",
+                "stsInetUsage": "Y",
+            }
+        ],
+        "cardClosed": [],
+        "cardOther": [],
+    }
+
+
+def mock_saving_list() -> dict[str, Any]:
+    product_property = {
+        "originalDeposit": "Y",
+        "intervalProfitFund": "N",
+        "interestRateType": "FIXED",
+        "withdraw": "Y",
+        "cusType": "INDIVIDUAL",
+        "channel": "ONLINE",
+    }
+    saving_limits = [{"openMinAmount": 1000000, "withdrawMinAmount": 100000, "depositMinAmount": 100000}]
+    item = {
+        "customerId": "MOCK-CUST-001",
+        "productCode": "MOCK.SAVING",
+        "savingAccountNumber": "777700001111",
+        "interestRate": 4.8,
+        "period": "3M",
+        "relationName": None,
+        "maturityDate": "02/09/2026",
+        "subProduct": "ONLINE",
+        "subProduct2": "",
+        "subProduct3": "",
+        "valueDate": "02/06/2026",
+        "openDate": "02/06/2026",
+        "interestLiquidAccount": "0123456789",
+        "nominatedAccount": "0123456789",
+        "accountType": "OSA",
+        "currency": "VND",
+        "intervalInterest": None,
+        "expectInterestFund": 120000,
+        "expectInterestEndFund": None,
+        "guardianId": None,
+        "beGuardedId": None,
+        "guardianName": None,
+        "guardianNationalId": None,
+        "channel": "ONLINE",
+        "customerName": "NGUYEN VAN A",
+        "isConvert": False,
+        "isCancelConvert": False,
+        "isCollateral": False,
+        "remain": 92,
+        "minWithdraw": 100000,
+        "productName": "Tiet kiem online mock",
+        "maturityInstructions": "AUTO_RENEW",
+        "productProperty": product_property,
+        "savingLimits": saving_limits,
+        "isDeposit": True,
+        "isShowDeposit": True,
+        "isWithDraw": True,
+        "isTerminate": True,
+        "isNew": False,
+        "depositMinAmount": 100000,
+        "dateT24": "20260602",
+        "isTerminateOnline": "Y",
+        "targetSavingName": None,
+        "type": "MOCK",
+        "isChangeTerminateMethod": "Y",
+        "principalAmount": 10000000,
+        "blockAmt": 0,
+    }
+    empty_section = {"total": 0, "totalExpectInterestFund": 0, "data": []}
+    return {
+        "refNo": mock_ref(),
+        "data": {
+            "onlineFixedSaving": {"total": 1, "totalExpectInterestFund": 120000, "data": [item]},
+            "branchSaving": empty_section,
+        },
+        "isError": False,
+    }
+
+
+def mock_loan_list() -> dict[str, Any]:
+    return {
+        "refNo": mock_ref(),
+        "totalLoan": "0",
+        "onlineLoansList": [],
+        "olaTotalBalance": "0",
+        "branchAccountList": [],
+        "lbaTotalBalance": "0",
+        "currencyEquivalent": "VND",
+    }
+
+
+def mock_bank_list() -> dict[str, Any]:
+    return {
+        "refNo": mock_ref(),
+        "listBank": [
+            {
+                "bankId": "001",
+                "bankName": "Ngan hang TMCP Quan Doi",
+                "bankCode": "MB",
+                "smlCode": "970422",
+                "citadCode": "01311001",
+                "indirectCitadCode": "01311001",
+                "typeTransfer": "FAST",
+                "isFreeFeeTransferFixAmt": "Y",
+                "isFreeFeeTransferFixAmt2": "Y",
+                "domBankIbps": "Y",
+                "isTransferHO": "Y",
+                "bankNameEN": "Military Commercial Joint Stock Bank",
+                "bankNameKOR": "",
+            },
+            {
+                "bankId": "002",
+                "bankName": "Ngan hang TMCP Ngoai thuong Viet Nam",
+                "bankCode": "VCB",
+                "smlCode": "970436",
+                "citadCode": "01203001",
+                "indirectCitadCode": "01203001",
+                "typeTransfer": "FAST",
+                "isFreeFeeTransferFixAmt": "N",
+                "isFreeFeeTransferFixAmt2": "N",
+                "domBankIbps": "Y",
+                "isTransferHO": "Y",
+                "bankNameEN": "Vietcombank",
+                "bankNameKOR": "",
+            },
+        ],
+    }
+
+
+def mock_saved_beneficiary() -> dict[str, Any]:
+    return {
+        "refNo": mock_ref(),
+        "baseFtList": [
+            {
+                "id": "MOCK-BEN-001",
+                "accountNo": "0987654321",
+                "name": "CONG TY TEST",
+                "alias": "Nha cung cap test",
+                "currency": "VND",
+                "isNotifyBen": "N",
+                "notifyBenValue": None,
+                "domesticType": "FAST",
+                "domesticIbps": "Y",
+                "domesticIbpsDetail": None,
+                "domesticIbpsCode": "MB",
+                "domesticIbpsName": "Ngan hang TMCP Quan Doi",
+                "domesticIbpsDirectCode": None,
+                "domesticIbpsIndirectCode": None,
+                "stateCode": None,
+                "stateName": None,
+                "branchCode": None,
+                "branchName": None,
+                "domesticFast": "Y",
+                "domesticFastName": "FAST",
+                "domesticFastCode": "FAST",
+                "isCard": "N",
+                "bankCode": "MB",
+                "type": "ACCOUNT",
+                "clazz": None,
+                "institution": None,
+                "custId": "MOCK-CUST-001",
+                "spiUserCode": None,
+                "cardId": None,
+            }
+        ],
+        "billPayeeList": [],
+    }
+
+
+def mock_account_name(body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "refNo": mock_ref(),
+        "benName": "NGUYEN VAN B",
+        "transferType": "FAST",
+        "riskCode": None,
+        "riskMessage": None,
+        "category": "ACCOUNT",
+        "accountType": "ACCOUNT",
+        "bankCode": str(body.get("bankCode") or "MB").upper(),
+        "benT24AcctNumber": str(body.get("accountNo") or body.get("dest_account") or "0987654321"),
+        "queryChannel": "WEB_TEST_MOCK",
+    }
+
+
+def mock_action(action: str, body: dict[str, Any]) -> dict[str, Any]:
+    actions = {
+        "balance": lambda: mock_balance(body),
+        "userinfo": lambda: mock_userinfo(body),
+        "transaction_history": lambda: mock_transaction_history(body),
+        "card_list": mock_card_list,
+        "saving_list": mock_saving_list,
+        "loan_list": mock_loan_list,
+        "bank_list": mock_bank_list,
+        "saved_beneficiary": mock_saved_beneficiary,
+        "account_name": lambda: mock_account_name(body),
+    }
+    if action not in actions:
+        raise ValueError(f"Action mock khong ho tro: {action}")
+    return actions[action]()
+
+
+def transaction_key(transaction: dict[str, Any]) -> str:
+    parts = [
+        transaction.get("refNo"),
+        transaction.get("docId"),
+        transaction.get("transactionDate"),
+        transaction.get("creditAmount"),
+        transaction.get("debitAmount"),
+        transaction.get("description"),
+    ]
+    return "|".join(str(part or "") for part in parts)
+
+
+class TransactionPoller:
+    def __init__(self, poller_id: str, body: dict[str, Any]):
+        self.poller_id = poller_id
+        self.mode = str(body.get("mode") or "mock").lower()
+        self.interval_seconds = read_int(body, "interval_seconds", default=5, minimum=5, maximum=3600)
+        self.days = read_int(body, "days", default=1, minimum=1, maximum=90)
+        self.account_no = str(body.get("accountNo") or body.get("account_no") or "").strip()
+        self.webhook_url = str(body.get("webhook_url") or "").strip()
+        self.notify_initial = bool(body.get("notify_initial", False))
+        self.created_at = now_iso()
+        self.last_check: str | None = None
+        self.next_check: str | None = None
+        self.running = False
+        self.checks = 0
+        self.baseline_count = 0
+        self.new_count = 0
+        self.sent_count = 0
+        self.queued_count = 0
+        self.failed_delivery_count = 0
+        self.error_count = 0
+        self.last_error: dict[str, Any] | None = None
+        self.events: list[dict[str, Any]] = []
+        self.seen_keys: set[str] = set()
+        self.delivery_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self.run, name=f"mbbank-poller-{poller_id}", daemon=True)
+        self.delivery_thread = threading.Thread(
+            target=self.run_delivery,
+            name=f"mbbank-delivery-{poller_id}",
+            daemon=True,
+        )
+        self.client: mbbank.MBBank | None = None
+        self.mock_base_transactions: list[dict[str, Any]] | None = None
+        self.client_body = body.copy()
+        self.client_body.pop("password", None)
+
+        if self.mode not in {"mock", "real"}:
+            raise ValueError("mode chi nhan 'mock' hoac 'real'.")
+        if self.webhook_url:
+            parsed = urlparse(self.webhook_url)
+            if parsed.scheme not in {"http", "https"}:
+                raise ValueError("webhook_url phai bat dau bang http:// hoac https://.")
+
+    def start(self) -> None:
+        self.running = True
+        self.delivery_thread.start()
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "poller_id": self.poller_id,
+            "mode": self.mode,
+            "running": self.running and not self.stop_event.is_set(),
+            "interval_seconds": self.interval_seconds,
+            "days": self.days,
+            "accountNo": self.account_no,
+            "webhook_url": self.webhook_url,
+            "created_at": self.created_at,
+            "last_check": self.last_check,
+            "next_check": self.next_check,
+            "checks": self.checks,
+            "baseline_count": self.baseline_count,
+            "new_count": self.new_count,
+            "queued_count": self.queued_count,
+            "queue_size": self.delivery_queue.qsize(),
+            "sent_count": self.sent_count,
+            "failed_delivery_count": self.failed_delivery_count,
+            "error_count": self.error_count,
+            "last_error": self.last_error,
+            "recent_events": self.events[-10:],
+        }
+
+    def run(self) -> None:
+        try:
+            if self.mode == "real":
+                self.client = make_client(self.client_body_with_password())
+                if not self.account_no:
+                    balance = self.client.getBalance()
+                    accounts = to_jsonable(balance).get("acct_list", [])
+                    if accounts:
+                        self.account_no = accounts[0]["acctNo"]
+            while not self.stop_event.is_set():
+                self.poll_once()
+                if self.stop_event.wait(self.interval_seconds):
+                    break
+        finally:
+            self.running = False
+
+    def client_body_with_password(self) -> dict[str, Any]:
+        # The original request body is stored only inside this worker object. It is never exposed via status.
+        return getattr(self, "_original_body", None) or self._restore_original_body()
+
+    def _restore_original_body(self) -> dict[str, Any]:
+        # This attribute is set by start_poller immediately after construction.
+        raise ValueError("Poller credentials were not initialized.")
+
+    def poll_once(self) -> None:
+        self.checks += 1
+        self.last_check = now_iso()
+        self.next_check = (dt.datetime.now().astimezone() + dt.timedelta(seconds=self.interval_seconds)).isoformat(
+            timespec="seconds"
+        )
+        try:
+            transactions = self.fetch_transactions()
+            new_transactions: list[dict[str, Any]] = []
+            for transaction in transactions:
+                key = transaction_key(transaction)
+                if not key:
+                    key = json.dumps(transaction, sort_keys=True, ensure_ascii=False)
+                if key in self.seen_keys:
+                    continue
+                self.seen_keys.add(key)
+                new_transactions.append(transaction)
+            if self.baseline_count == 0 and self.checks == 1 and not self.notify_initial:
+                self.baseline_count = len(self.seen_keys)
+                self.add_event("baseline", {"count": self.baseline_count})
+                return
+            for transaction in new_transactions:
+                self.new_count += 1
+                event = {
+                    "type": "mbbank.transaction",
+                    "poller_id": self.poller_id,
+                    "mode": self.mode,
+                    "accountNo": self.account_no,
+                    "detected_at": now_iso(),
+                    "transaction": transaction,
+                }
+                self.add_event("transaction", event)
+                self.queue_webhook(event)
+            self.last_error = None
+        except Exception as exc:
+            _, error = classify_error(exc)
+            self.error_count += 1
+            self.last_error = error
+            self.add_event("error", error)
+
+    def fetch_transactions(self) -> list[dict[str, Any]]:
+        if self.mode == "mock":
+            if self.mock_base_transactions is None:
+                self.mock_base_transactions = mock_transaction_history(
+                    {"accountNo": self.account_no or "0123456789"}
+                )["transactionHistoryList"]
+            base = self.mock_base_transactions
+            if self.checks >= 2:
+                txn = base[0].copy()
+                txn["refNo"] = mock_ref("POLL")
+                txn["docId"] = mock_ref("DOC")
+                txn["transactionDate"] = dt.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+                txn["description"] = f"MOCK POLL EVENT {self.checks}"
+                return [txn] + base
+            return base
+        if self.client is None:
+            raise ValueError("Poller client chua san sang.")
+        to_date = dt.datetime.now()
+        from_date = to_date - dt.timedelta(days=self.days)
+        history = self.client.getTransactionAccountHistory(
+            accountNo=self.account_no or None,
+            from_date=from_date,
+            to_date=to_date,
+        )
+        return to_jsonable(history).get("transactionHistoryList", [])
+
+    def queue_webhook(self, event: dict[str, Any]) -> None:
+        if not self.webhook_url:
+            return
+        self.queued_count += 1
+        self.delivery_queue.put({"event": event, "attempt": 0})
+
+    def run_delivery(self) -> None:
+        while not self.stop_event.is_set() or not self.delivery_queue.empty():
+            try:
+                item = self.delivery_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            event = item["event"]
+            attempt = int(item.get("attempt", 0)) + 1
+            try:
+                response = requests.post(self.webhook_url, json=event, timeout=3)
+                response.raise_for_status()
+                self.sent_count += 1
+                self.add_event(
+                    "webhook_sent",
+                    {
+                        "attempt": attempt,
+                        "status_code": response.status_code,
+                        "transaction_key": transaction_key(event.get("transaction", {})),
+                    },
+                )
+            except Exception as exc:
+                if attempt < 5 and not self.stop_event.is_set():
+                    time.sleep(min(2**attempt, 15))
+                    item["attempt"] = attempt
+                    self.delivery_queue.put(item)
+                else:
+                    self.failed_delivery_count += 1
+                    self.add_event(
+                        "webhook_failed",
+                        {
+                            "attempt": attempt,
+                            "error": str(exc),
+                            "transaction_key": transaction_key(event.get("transaction", {})),
+                        },
+                    )
+            finally:
+                self.delivery_queue.task_done()
+
+    def add_event(self, kind: str, payload: dict[str, Any]) -> None:
+        self.events.append({"kind": kind, "timestamp": now_iso(), "payload": payload})
+        if len(self.events) > 100:
+            self.events = self.events[-100:]
+
+
+def start_poller(body: dict[str, Any]) -> dict[str, Any]:
+    if os.environ.get("VERCEL"):
+        raise ValueError(
+            "Vercel serverless khong ho tro poller nen chay nen lien tuc moi 5 giay. "
+            "Hay chay poller tren VPS/Render/Railway/Fly.io, hoac dung external scheduler + database."
+        )
+    poller_id = f"POLL-{uuid.uuid4().hex[:12].upper()}"
+    poller = TransactionPoller(poller_id, body)
+    poller._original_body = body.copy()
+    with WEBHOOK_POLLERS_LOCK:
+        WEBHOOK_POLLERS[poller_id] = poller
+    poller.start()
+    return poller.snapshot()
+
+
+def stop_poller(body: dict[str, Any]) -> dict[str, Any]:
+    poller_id = require_text(body, "poller_id", "poller_id")
+    with WEBHOOK_POLLERS_LOCK:
+        poller = WEBHOOK_POLLERS.get(poller_id)
+    if poller is None:
+        raise ValueError("Khong tim thay poller_id.")
+    poller.stop()
+    return poller.snapshot()
+
+
+def poller_status(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    poller_id = str((body or {}).get("poller_id") or "").strip()
+    with WEBHOOK_POLLERS_LOCK:
+        if poller_id:
+            poller = WEBHOOK_POLLERS.get(poller_id)
+            if poller is None:
+                raise ValueError("Khong tim thay poller_id.")
+            return poller.snapshot()
+        return {"pollers": [poller.snapshot() for poller in WEBHOOK_POLLERS.values()]}
+
+
+def real_action(action: str, body: dict[str, Any]) -> Any:
+    mb = make_client(body)
+    if action == "balance":
+        return mb.getBalance()
+    if action == "userinfo":
+        return mb.userinfo()
+    if action == "transaction_history":
+        days = read_int(body, "days", default=30, minimum=1, maximum=90)
+        to_date = dt.datetime.now()
+        from_date = to_date - dt.timedelta(days=days)
+        account_no = str(body.get("accountNo") or "").strip() or None
+        return mb.getTransactionAccountHistory(accountNo=account_no, from_date=from_date, to_date=to_date)
+    if action == "card_list":
+        return mb.getCardList()
+    if action == "saving_list":
+        return mb.getSavingList()
+    if action == "loan_list":
+        return mb.getLoanList()
+    if action == "bank_list":
+        return mb.getBankList()
+    if action == "saved_beneficiary":
+        return mb.getSavedBeneficiary()
+    if action == "account_name":
+        account_no = require_text(body, "accountNo", "so tai khoan nhan")
+        bank_code = require_text(body, "bankCode", "ma ngan hang")
+        debit_account = require_text(body, "debitAccount", "tai khoan nguon")
+        return mb.getAccountName(accountNo=account_no, bankCode=bank_code, debitAccount=debit_account)
+    raise ValueError(f"Action real khong ho tro: {action}")
+
+
+def prune_transfer_sessions() -> None:
+    now = time.time()
+    expired = [
+        transfer_id
+        for transfer_id, session in TRANSFER_SESSIONS.items()
+        if now - float(session.get("created_at", now)) > TRANSFER_SESSION_TTL_SECONDS
+    ]
+    for transfer_id in expired:
+        TRANSFER_SESSIONS.pop(transfer_id, None)
+
+
+def get_transfer_session(transfer_id: str) -> dict[str, Any]:
+    prune_transfer_sessions()
+    session = TRANSFER_SESSIONS.get(transfer_id)
+    if session is None:
+        raise ValueError("Khong tim thay phien chuyen tien. Hay bam 'Tao/kiem tra lenh' lai.")
+    return session
+
+
+def transfer_snapshot(ctx: Any) -> dict[str, Any]:
+    bank = to_jsonable(getattr(ctx, "bank", None))
+    to_account_name = to_jsonable(getattr(ctx, "to_account_name", None))
+    return {
+        "src_account": getattr(ctx, "src_account", None),
+        "dest_account": getattr(ctx, "dest_account", None),
+        "bank_code": getattr(ctx, "bank_code", None),
+        "amount": getattr(ctx, "amount", None),
+        "message": getattr(ctx, "message", None),
+        "bank": bank,
+        "to_account_name": to_account_name,
+        "refNo": getattr(ctx, "refNo", None),
+        "has_transaction_authen": getattr(ctx, "transaction_authen", None) is not None,
+    }
+
+
+def mock_transfer(action: str, body: dict[str, Any]) -> dict[str, Any]:
+    transfer_id = str(body.get("transfer_id") or f"MOCK-TRF-{uuid.uuid4().hex[:10].upper()}")
+    base = {
+        "transfer_id": transfer_id,
+        "dry_run": bool(body.get("dry_run", True)),
+        "src_account": str(body.get("src_account") or "0123456789"),
+        "dest_account": str(body.get("dest_account") or "0987654321"),
+        "bank_code": str(body.get("bank_code") or "MB").upper(),
+        "amount": int(body.get("amount") or 10000),
+        "message": str(body.get("message") or "TEST API"),
+    }
+    if action == "prepare":
+        return {
+            **base,
+            "status": "VERIFIED_MOCK",
+            "bank": mock_bank_list()["listBank"][0],
+            "to_account_name": mock_account_name(body),
+            "verify_response": mock_transfer_verify(body),
+        }
+    if action == "auth_list":
+        return {
+            **base,
+            "authList": [
+                {"code": "SMART_OTP", "name": "Smart OTP", "alias": "smart_otp"},
+                {"code": "APPROVE_QR", "name": "Quet QR tren app MB", "alias": "qr"},
+            ],
+        }
+    if action == "qr":
+        qr_content = f"TRANID|MOCK-{uuid.uuid4().hex[:12].upper()}"
+        return {**base, "qrContent": qr_content, "qrDataUrl": qr_data_url(qr_content)}
+    if action == "execute":
+        return {
+            **base,
+            "status": "DRY_RUN_OK",
+            "executed": False,
+            "note": "Mock/dry-run khong goi lenh chuyen tien that.",
+            "response": mock_transfer_verify(body),
+        }
+    raise ValueError(f"Action transfer mock khong ho tro: {action}")
+
+
+def mock_transfer_verify(body: dict[str, Any]) -> dict[str, Any]:
+    amount = str(body.get("amount") or 10000)
+    return {
+        "refNo": mock_ref("TRF"),
+        "srcAccountNumber": str(body.get("src_account") or "0123456789"),
+        "srcAccountCurrency": "VND",
+        "srcAccountType": "ACCOUNT",
+        "srcAccountName": "NGUYEN VAN A",
+        "srcAccountAlias": "Tai khoan thanh toan",
+        "benAccountNumber": str(body.get("dest_account") or "0987654321"),
+        "benAccountName": "NGUYEN VAN B",
+        "benBankName": "Ngan hang TMCP Quan Doi",
+        "benBankCd": str(body.get("bank_code") or "MB").upper(),
+        "amount": amount,
+        "message": str(body.get("message") or "TEST API"),
+        "chargeCode": "SHA",
+        "fee": "0",
+        "transferType": "FAST",
+        "ftId": None,
+        "vat": "0",
+        "totalFee": "0",
+        "authenType": "SMART_OTP",
+        "addInfo": {"authenType": "SMART_OTP", "authenTypeFinal": "SMART_OTP"},
+        "riskCode": None,
+        "riskMessage": None,
+        "beanResponse": None,
+        "posMid": None,
+    }
+
+
+def real_transfer(action: str, body: dict[str, Any]) -> dict[str, Any]:
+    prune_transfer_sessions()
+    if action == "prepare":
+        mb = make_client(body)
+        src_account = require_text(body, "src_account", "tai khoan nguon")
+        dest_account = require_text(body, "dest_account", "tai khoan nhan")
+        bank_code = require_text(body, "bank_code", "ma ngan hang").upper()
+        amount = read_int(body, "amount", default=10000, minimum=1000, maximum=999_999_999_999)
+        message = str(body.get("message") or "TEST API").strip()[:140]
+        ctx = make_transfer_context(
+            mb,
+            src_account=src_account,
+            dest_account=dest_account,
+            bank_code=bank_code,
+            amount=amount,
+            message=message,
+        )
+        transfer_id = f"TRF-{uuid.uuid4().hex[:16].upper()}"
+        TRANSFER_SESSIONS[transfer_id] = {
+            "created_at": time.time(),
+            "context": ctx,
+            "auth_list": [],
+        }
+        return {
+            "transfer_id": transfer_id,
+            "status": "VERIFIED_REAL_NOT_EXECUTED",
+            "snapshot": transfer_snapshot(ctx),
+            "ttl_seconds": TRANSFER_SESSION_TTL_SECONDS,
+        }
+
+    transfer_id = require_text(body, "transfer_id", "ma phien chuyen tien")
+    session = get_transfer_session(transfer_id)
+    ctx = session["context"]
+
+    if action == "auth_list":
+        auth_response = ctx.get_auth_list()
+        auth_list = auth_response.authList
+        session["auth_list"] = auth_list
+        return {
+            "transfer_id": transfer_id,
+            "authList": to_jsonable(auth_list),
+            "snapshot": transfer_snapshot(ctx),
+        }
+
+    if action == "qr":
+        qr_content = ctx.get_qr_code()
+        return {
+            "transfer_id": transfer_id,
+            "qrContent": qr_content,
+            "qrDataUrl": qr_data_url(qr_content),
+            "snapshot": transfer_snapshot(ctx),
+            "next_steps": [
+                "Mo app MB va quet QR nay neu phuong thuc xac thuc yeu cau QR/D-OTP.",
+                "Nhap ma OTP/D-OTP sinh ra cho dung giao dich nay.",
+                "Nhap OK roi bam Thuc hien.",
+            ],
+        }
+
+    if action == "execute":
+        confirm_text = str(body.get("confirm_text") or "").strip()
+        wants_real_transfer = confirm_text.upper() == "OK"
+        if bool(body.get("dry_run", True)) and not wants_real_transfer:
+            return {
+                "transfer_id": transfer_id,
+                "status": "DRY_RUN_OK",
+                "executed": False,
+                "snapshot": transfer_snapshot(ctx),
+                "note": "Dry-run: khong goi endpoint make-transfer. Nhap OK o o xac nhan de chuyen that.",
+                "next_steps": [
+                    "Bam Lay phuong thuc neu chua co danh sach xac thuc.",
+                    "Bam Tao QR/Auth truoc khi chuyen that.",
+                    "Nhap OTP va OK, sau do bam Thuc hien.",
+                ],
+            }
+        if not wants_real_transfer:
+            raise ValueError("Nhap OK de xac nhan chuyen tien that.")
+        otp = require_text(body, "otp", "OTP/ma xac thuc")
+        if getattr(ctx, "transaction_authen", None) is None:
+            raise ValueError("Hay bam Tao QR/Auth truoc khi gui lenh chuyen tien that.")
+        auth_code = str(body.get("auth_code") or "").strip()
+        auth_item = find_auth_item(session, auth_code, body.get("auth_type"))
+        transfer_response = ctx.transfer(otp=otp, auth_type=auth_item)
+        TRANSFER_SESSIONS.pop(transfer_id, None)
+        return {
+            "transfer_id": transfer_id,
+            "executed": True,
+            "response": transfer_response,
+        }
+
+    raise ValueError(f"Action transfer real khong ho tro: {action}")
+
+
+def find_auth_item(session: dict[str, Any], auth_code: str, auth_type: Any) -> AuthListItem:
+    auth_list = session.get("auth_list") or []
+    for item in auth_list:
+        item_code = getattr(item, "code", "")
+        item_alias = getattr(item, "alias", "")
+        if auth_code and auth_code in {item_code, item_alias}:
+            return item
+    if isinstance(auth_type, dict):
+        return AuthListItem.model_validate(auth_type, strict=True)
+    raise ValueError("Chua chon phuong thuc xac thuc. Hay bam 'Lay phuong thuc' va chon mot muc.")
+
+
+def classify_error(exc: Exception) -> tuple[int, dict[str, Any]]:
+    if isinstance(exc, MBBankAPIError):
+        error = {
+            "type": "MBBankAPIError",
+            "code": exc.code,
+            "message": exc.message,
+        }
+        if exc.code == "GW18":
+            error["message_vi"] = (
+                "MB tra ve GW18 o buoc dang nhap. Hay kiem tra lai ten dang nhap Internet Banking/app MB "
+                "(khong phai so tai khoan), mat khau, va tinh trang khoa tai khoan."
+            )
+            error["suggestions"] = [
+                "Thu dang nhap truc tiep tren https://online.mbbank.com.vn/pl/login?returnUrl=%2F bang dung thong tin nay.",
+                "Neu web/app MB cung bao loi, dung Quen mat khau hoac lien he MB de mo khoa.",
+                "Khong thu sai qua nhieu lan vi co the lam khoa tai khoan.",
+            ]
+        elif exc.code == "GW283":
+            error["message_vi"] = "Captcha sai. Tang so lan thu captcha hoac thu lai sau vai giay."
+        elif exc.code in {"GW21", "GW20"}:
+            error["message_vi"] = "Thong tin dang nhap khong hop le. Kiem tra username/password."
+        elif exc.code == "GW300":
+            error["message_vi"] = (
+                "Tai khoan nguon khong thuoc khach hang dang dang nhap. Hay bam Lay TK nguon cua toi "
+                "va chon dung acctNo trong danh sach so du."
+            )
+            error["suggestions"] = [
+                "Khong dung so dien thoai, username dang nhap, hoac tai khoan nhan lam TK nguon.",
+                "Bam Lay TK nguon cua toi de web tu dien tai khoan nguon hop le.",
+                "O Ma ngan hang nhan nhap bankCode, vi du noi bo MB la MB.",
+            ]
+        elif exc.code == "410":
+            error["message_vi"] = (
+                "MB tu choi xac thuc giao dich. Ma OTP/D-OTP khong dung, het han, khong khop phuong thuc, "
+                "hoac ban chua quet QR/Auth cho dung giao dich."
+            )
+            error["suggestions"] = [
+                "Bam Tao QR/Auth lai, quet QR moi trong app MB neu phuong thuc yeu cau.",
+                "Chon dung phuong thuc trong danh sach Lay phuong thuc.",
+                "Nhap dung ma OTP/D-OTP vua sinh ra, khong dung lai ma cu.",
+                "Neu da thu sai, tao phien chuyen tien moi de lay QR/Auth moi.",
+            ]
+        return HTTPStatus.BAD_GATEWAY, error
+    if isinstance(exc, CryptoVerifyError):
+        return HTTPStatus.BAD_GATEWAY, {
+            "type": "CryptoVerifyError",
+            "message": str(exc),
+            "content_type": exc.content_type,
+        }
+    if isinstance(exc, (CapchaError, BankNotFoundError, MBBankError)):
+        return HTTPStatus.BAD_GATEWAY, {"type": exc.__class__.__name__, "message": str(exc)}
+    if isinstance(exc, PermissionError):
+        return HTTPStatus.UNAUTHORIZED, {"type": "Unauthorized", "message": str(exc)}
+    if isinstance(exc, PyMongoError):
+        return HTTPStatus.BAD_GATEWAY, {
+            "type": exc.__class__.__name__,
+            "message": "Loi ket noi/ghi MongoDB.",
+            "detail": str(exc),
+        }
+    if isinstance(exc, ValueError):
+        return HTTPStatus.BAD_REQUEST, {"type": "ValidationError", "message": str(exc)}
+    return HTTPStatus.INTERNAL_SERVER_ERROR, {
+        "type": exc.__class__.__name__,
+        "message": str(exc),
+        "traceback": traceback.format_exc(limit=5),
+    }
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    server_version = "MBBankWebTest/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        message = format % args
+        message = TOKEN_LOG_RE.sub(r"\1***", message)
+        sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), message))
+
+    def send_json(self, status: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def require_api_key(self) -> bool:
+        expected = configured_api_key()
+        if not expected:
+            return True
+        provided = self.headers.get("X-API-Key", "").strip()
+        if provided == expected:
+            return True
+        self.send_json(
+            HTTPStatus.UNAUTHORIZED,
+            response_payload(
+                ok=False,
+                action="auth",
+                mode="local",
+                error={
+                    "type": "Unauthorized",
+                    "message": "Thieu hoac sai X-API-Key.",
+                },
+            ),
+        )
+        return False
+
+    def read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON khong hop le: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Request body phai la JSON object.")
+        return parsed
+
+    def send_disabled_endpoint(self, action: str, mode: str = "disabled") -> None:
+        self.send_json(
+            HTTPStatus.GONE,
+            response_payload(
+                ok=False,
+                action=action,
+                mode=mode,
+                error={
+                    "type": "EndpointDisabled",
+                    "message": "Endpoint nay da bi tat trong ban GitHub/Vercel nay. Chi giu luong Telegram API, luu phien va API doc du lieu.",
+                },
+            ),
+        )
+
+    def handle_read_action(self, parsed: Any, body: dict[str, Any]) -> None:
+        body, token_info = apply_token_session(parsed, body, self.headers)
+        mode = str(body.get("mode") or ("real" if token_info else "mock")).lower()
+        if mode not in {"mock", "real"}:
+            raise ValueError("mode chi nhan 'mock' hoac 'real'.")
+        action = API_ROUTE_ACTIONS.get(parsed.path) or require_text(body, "action", "action")
+        data = mock_action(action, body) if mode == "mock" else real_action(action, body)
+        meta: dict[str, Any] = {
+            "endpoint": parsed.path,
+            "token_used": token_info is not None,
+            "available_endpoints": READ_ONLY_ENDPOINTS,
+        }
+        if token_info:
+            meta["session"] = token_info
+        self.send_json(
+            HTTPStatus.OK,
+            response_payload(
+                ok=True,
+                action=action,
+                mode=mode,
+                data=data,
+                meta=meta,
+            ),
+        )
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/") and not self.require_api_key():
+            return
+        if parsed.path == "/api/health":
+            self.send_json(
+                HTTPStatus.OK,
+                response_payload(
+                    ok=True,
+                    action="health",
+                    mode="local",
+                    data={
+                        "service": "MBBank API Token Gateway",
+                        "version": "2.0",
+                        "python": sys.version.split()[0],
+                        "mbbank_lib": getattr(mbbank, "__version__", "unknown"),
+                        "token_mode": "stateless",
+                        "secret_configured": secret_is_configured(),
+                        "mongo_enabled": mongo_enabled(),
+                        "mongo_db": configured_mongo_db_name() if mongo_enabled() else None,
+                        "telegram_auth": {
+                            **get_telegram_bot_config(),
+                            "manual_login": False,
+                        },
+                        "supported_banks": SUPPORTED_BANKS,
+                        "endpoints": READ_ONLY_ENDPOINTS,
+                        "disabled_endpoints": ["/api/test", "/api/auth/telegram/qr/*", "/api/transfer", "/api/webhook-poller/*"],
+                    },
+                ),
+            )
+            return
+        if parsed.path == "/api/auth/config":
+            bot_config = get_telegram_bot_config()
+            self.send_json(
+                HTTPStatus.OK,
+                response_payload(
+                    ok=True,
+                    action="auth.config",
+                    mode="local",
+                    data={
+                        "mongo_enabled": mongo_enabled(),
+                        "manual_login": False,
+                        **bot_config,
+                    },
+                ),
+            )
+            return
+        if parsed.path.startswith("/api/auth/telegram/qr/status/"):
+            self.send_disabled_endpoint("auth.telegram_qr.disabled")
+            return
+        if parsed.path == "/api/auth/me":
+            try:
+                body = request_body_from_query(parsed)
+                user = require_telegram_user(parsed, body, self.headers)
+                self.send_json(
+                    HTTPStatus.OK,
+                    response_payload(ok=True, action="auth.me", mode="telegram", data={"user": sanitize_telegram_user(user)}),
+                )
+            except Exception as exc:
+                status, error = classify_error(exc)
+                self.send_json(status, response_payload(ok=False, action="auth.me", mode="telegram", error=error))
+            return
+        if parsed.path == "/api/sessions":
+            try:
+                body = request_body_from_query(parsed)
+                user = require_verified_telegram_user(parsed, body, self.headers)
+                self.send_json(
+                    HTTPStatus.OK,
+                    response_payload(
+                        ok=True,
+                        action="sessions.list",
+                        mode="telegram",
+                        data={"user": sanitize_telegram_user(user), "sessions": list_mbbank_sessions(user, include_token=True)},
+                    ),
+                )
+            except Exception as exc:
+                status, error = classify_error(exc)
+                self.send_json(status, response_payload(ok=False, action="sessions.list", mode="telegram", error=error))
+            return
+        if parsed.path == "/api/session/info":
+            try:
+                body = request_body_from_query(parsed)
+                _, token_info = apply_token_session(parsed, body, self.headers)
+                if token_info is None:
+                    raise ValueError("Thieu token de xem thong tin phien.")
+                self.send_json(
+                    HTTPStatus.OK,
+                    response_payload(ok=True, action="session.info", mode="real", data=token_info),
+                )
+            except Exception as exc:
+                status, error = classify_error(exc)
+                self.send_json(status, response_payload(ok=False, action="session.info", mode="unknown", error=error))
+            return
+        if parsed.path == "/api/transfer" or parsed.path.startswith("/api/webhook-poller/"):
+            self.send_disabled_endpoint("disabled")
+            return
+        if parsed.path == "/api/test":
+            self.send_disabled_endpoint("test.disabled")
+            return
+        if parsed.path in API_ROUTE_ACTIONS:
+            try:
+                self.handle_read_action(parsed, request_body_from_query(parsed))
+            except Exception as exc:
+                status, error = classify_error(exc)
+                self.send_json(status, response_payload(ok=False, action="read", mode="unknown", error=error))
+            return
+        self.serve_static(parsed.path)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/") and not self.require_api_key():
+            return
+        try:
+            body = self.read_json_body()
+            for key, value in query_params(parsed).items():
+                body.setdefault(key, value)
+            mode = str(body.get("mode") or "real").lower()
+            if parsed.path == "/api/auth/telegram":
+                data = create_verified_telegram_session(body)
+                self.send_json(HTTPStatus.OK, response_payload(ok=True, action="auth.telegram", mode="telegram", data=data))
+                return
+            if parsed.path == "/api/auth/telegram/qr/create":
+                self.send_disabled_endpoint("auth.telegram_qr.disabled")
+                return
+            if parsed.path == "/api/auth/me":
+                user = require_telegram_user(parsed, body, self.headers)
+                self.send_json(
+                    HTTPStatus.OK,
+                    response_payload(ok=True, action="auth.me", mode="telegram", data={"user": sanitize_telegram_user(user)}),
+                )
+                return
+            if parsed.path == "/api/auth/logout":
+                user = require_telegram_user(parsed, body, self.headers)
+                ensure_mongo_indexes()
+                get_mongo_db().telegram_users.update_one(
+                    {"telegramId": str(user.get("telegramId"))},
+                    {"$set": {"sessionTokenHash": "", "lastSeen": mongo_now()}},
+                )
+                self.send_json(HTTPStatus.OK, response_payload(ok=True, action="auth.logout", mode="telegram", data={"logged_out": True}))
+                return
+            if parsed.path == "/api/sessions":
+                user = require_verified_telegram_user(parsed, body, self.headers)
+                self.send_json(
+                    HTTPStatus.OK,
+                    response_payload(
+                        ok=True,
+                        action="sessions.list",
+                        mode="telegram",
+                        data={"user": sanitize_telegram_user(user), "sessions": list_mbbank_sessions(user, include_token=True)},
+                    ),
+                )
+                return
+            if parsed.path == "/api/session/revoke":
+                user = require_verified_telegram_user(parsed, body, self.headers)
+                session_id = require_text(body, "session_id", "session_id")
+                data = revoke_mbbank_session(user, session_id)
+                self.send_json(HTTPStatus.OK, response_payload(ok=True, action="session.revoke", mode="telegram", data=data))
+                return
+            if parsed.path == "/api/session":
+                telegram_user = require_verified_telegram_user(parsed, body, self.headers) if mongo_enabled() else None
+                data = create_session_token(body, telegram_user=telegram_user)
+                self.send_json(HTTPStatus.OK, response_payload(ok=True, action="session.create", mode=mode, data=data))
+                return
+            if parsed.path == "/api/session/info":
+                _, token_info = apply_token_session(parsed, body, self.headers)
+                if token_info is None:
+                    raise ValueError("Thieu token de xem thong tin phien.")
+                self.send_json(
+                    HTTPStatus.OK,
+                    response_payload(ok=True, action="session.info", mode="real", data=token_info),
+                )
+                return
+            if parsed.path == "/api/transfer" or parsed.path.startswith("/api/webhook-poller/"):
+                self.send_disabled_endpoint("disabled", mode=mode)
+                return
+            if parsed.path == "/api/test":
+                self.send_disabled_endpoint("test.disabled")
+                return
+            if parsed.path in API_ROUTE_ACTIONS:
+                self.handle_read_action(parsed, body)
+                return
+            self.send_json(
+                HTTPStatus.NOT_FOUND,
+                response_payload(
+                    ok=False,
+                    action="unknown",
+                    mode=mode,
+                    error={"type": "NotFound", "message": f"Khong co endpoint {parsed.path}"},
+                ),
+            )
+        except Exception as exc:
+            mode = "unknown"
+            action = "unknown"
+            try:
+                mode = str(locals().get("body", {}).get("mode") or "unknown")
+                action = str(locals().get("body", {}).get("action") or "unknown")
+            except Exception:
+                pass
+            status, error = classify_error(exc)
+            self.send_json(status, response_payload(ok=False, action=action, mode=mode, error=error))
+
+    def serve_static(self, request_path: str) -> None:
+        if request_path in {"", "/"}:
+            relative = "index.html"
+        else:
+            relative = unquote(request_path.lstrip("/"))
+        target = (WEB_DIR / relative).resolve()
+        try:
+            target.relative_to(WEB_DIR)
+        except ValueError:
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
+        if not target.exists() or not target.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        raw = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Chay web local quan ly phien MBBank API.")
+    parser.add_argument("--host", default="127.0.0.1", help="Host bind, mac dinh 127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000, help="Port web local, mac dinh 8000")
+    args = parser.parse_args()
+
+    httpd = ThreadingHTTPServer((args.host, args.port), ApiHandler)
+    print(f"MBBank API Web Test dang chay: http://{args.host}:{args.port}")
+    print("Nhan Ctrl+C de dung server.")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MBBank Session Gateway</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="app-header">
+        <div class="brand-block">
+          <div class="brand-mark">MB</div>
+          <div>
+            <h1>MBBank Session Gateway</h1>
+            <p>Lưu phiên bằng Telegram API, quản lý token MBBank trên MongoDB.</p>
+          </div>
+        </div>
+        <div class="status-row">
+          <span class="status-pill" id="healthStatus">Đang kiểm tra</span>
+          <span class="status-pill muted" id="telegramStatus">Chưa đăng nhập</span>
+        </div>
+      </header>
+
+      <section class="workspace">
+        <aside class="side-stack">
+          <section class="card accent-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Telegram API</span>
+                <h2>Đăng nhập Telegram</h2>
+              </div>
+              <span class="mini-badge" id="botReadyBadge">Đang tải</span>
+            </div>
+
+            <div class="telegram-user" id="telegramUserBox">
+              <div class="avatar-fallback">TG</div>
+              <div>
+                <strong>Chưa có phiên Telegram</strong>
+                <span>Dùng Telegram Login Widget để tạo phiên đã ký và lưu trên MongoDB.</span>
+              </div>
+            </div>
+
+            <div class="telegram-widget-card" id="telegramWidgetHost"></div>
+
+            <div class="hint-panel" id="telegramHint">
+              Cần cấu hình TELEGRAM_BOT_TOKEN và bot username để dùng Telegram API.
+            </div>
+
+            <div class="action-row two">
+              <button id="checkTelegram">Kiểm tra phiên</button>
+              <button id="logoutTelegram">Đăng xuất</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">MBBank</span>
+                <h2>Lưu phiên hoạt động</h2>
+              </div>
+            </div>
+
+            <div class="form-grid two">
+              <label>
+                <span>API key server</span>
+                <input id="apiKey" type="password" placeholder="X-API-Key nếu có" />
+              </label>
+              <label>
+                <span>Ngân hàng</span>
+                <select id="bank">
+                  <option value="MB">MBBank</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="form-grid two">
+              <label>
+                <span>Tên đăng nhập MB</span>
+                <input id="username" autocomplete="username" placeholder="Username app MB" />
+              </label>
+              <label>
+                <span>Mật khẩu MB</span>
+                <input id="password" type="password" autocomplete="current-password" placeholder="Mật khẩu MB" />
+              </label>
+            </div>
+
+            <div class="form-grid three">
+              <label>
+                <span>Hạn token</span>
+                <input id="ttlDays" type="number" min="1" max="365" value="30" />
+              </label>
+              <label>
+                <span>Timeout</span>
+                <input id="timeout" type="number" min="5" max="120" value="25" />
+              </label>
+              <label>
+                <span>Thử captcha</span>
+                <input id="retryTimes" type="number" min="1" max="30" value="6" />
+              </label>
+            </div>
+
+            <label class="checkline">
+              <input id="validateLogin" type="checkbox" checked />
+              <span>Kiểm tra đăng nhập thật trước khi lưu phiên</span>
+            </label>
+
+            <div class="action-row three">
+              <button class="primary" id="createToken">Tạo và lưu phiên</button>
+              <button id="sessionInfo">Kiểm tra token</button>
+              <button id="copyToken">Copy token</button>
+            </div>
+
+            <label>
+              <span>Token hiện tại</span>
+              <textarea id="token" rows="4" spellcheck="false" placeholder="Token sẽ hiện sau khi tạo hoặc chọn phiên"></textarea>
+            </label>
+          </section>
+        </aside>
+
+        <section class="main-stack">
+          <section class="card workbench">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">MongoDB</span>
+                <h2>Phiên đang lưu</h2>
+              </div>
+              <button id="loadSessions">Tải lại</button>
+            </div>
+
+            <div class="session-toolbar">
+              <label>
+                <span>Chọn phiên</span>
+                <select id="savedSessions">
+                  <option value="">Chưa có phiên</option>
+                </select>
+              </label>
+              <button id="revokeSession">Thu hồi phiên</button>
+            </div>
+
+            <div class="session-table-wrap">
+              <table class="session-table">
+                <thead>
+                  <tr>
+                    <th>Ngân hàng</th>
+                    <th>Tài khoản</th>
+                    <th>Trạng thái</th>
+                    <th>Hết hạn</th>
+                  </tr>
+                </thead>
+                <tbody id="sessionTableBody">
+                  <tr>
+                    <td colspan="4">Đăng nhập Telegram để tải phiên.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card output-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">System</span>
+                <h2>JSON hệ thống</h2>
+              </div>
+              <button id="copyJson">Copy JSON</button>
+            </div>
+            <pre id="jsonOutput">{}</pre>
+          </section>
+        </section>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
