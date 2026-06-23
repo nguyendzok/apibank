@@ -411,7 +411,7 @@ def sanitize_telegram_user(user: dict[str, Any] | None) -> dict[str, Any] | None
         "username": str(user.get("username") or ""),
         "firstName": str(user.get("firstName") or ""),
         "lastName": str(user.get("lastName") or ""),
-        "photoUrl": str(user.get("photoUrl") or ""),
+        "photoUrl": str(user.get("photoUrl") or user.get("photo_url") or ""),
         "verified": bool(user.get("verified")),
     }
 
@@ -420,18 +420,20 @@ def save_telegram_session(normalized: dict[str, Any], verified: bool) -> dict[st
     ensure_mongo_indexes()
     session_token = new_session_token()
     now = mongo_now()
+    db = get_mongo_db()
+    existing = db.telegram_users.find_one({"telegramId": normalized["id"]}) or {}
+    photo_url = normalized["photo_url"] or str(existing.get("photoUrl") or "")
     doc = {
         "telegramId": normalized["id"],
         "username": normalized["username"],
         "firstName": normalized["first_name"],
         "lastName": normalized["last_name"],
-        "photoUrl": normalized["photo_url"],
+        "photoUrl": photo_url,
         "verified": verified,
         "sessionTokenHash": hash_text(session_token),
         "sessionCreatedAt": now,
         "lastSeen": now,
     }
-    db = get_mongo_db()
     db.telegram_users.update_one(
         {"telegramId": normalized["id"]},
         {"$set": doc, "$setOnInsert": {"createdAt": now}},

@@ -16,6 +16,7 @@ const logoutTelegramButton = document.querySelector("#logoutTelegram");
 const API_KEY = "mbbank_api_key";
 const ACTIVE_TOKEN_KEY = "mbbank_active_token";
 const TELEGRAM_TOKEN_KEY = "mbbank_telegram_session";
+const TELEGRAM_USER_KEY = "mbbank_telegram_user";
 
 let telegramUser = null;
 let sessionsCache = [];
@@ -37,13 +38,51 @@ function getTelegramToken() {
   return localStorage.getItem(TELEGRAM_TOKEN_KEY) || "";
 }
 
+function cachedTelegramUser() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(TELEGRAM_USER_KEY) || "null");
+    return cached && cached.telegramId ? cached : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeTelegramUser(user, fallback = null) {
+  if (!user) return fallback || null;
+  return {
+    telegramId: String(user.telegramId || user.id || fallback?.telegramId || ""),
+    username: String(user.username || fallback?.username || "").replace(/^@/, ""),
+    firstName: String(user.firstName || user.first_name || fallback?.firstName || ""),
+    lastName: String(user.lastName || user.last_name || fallback?.lastName || ""),
+    photoUrl: safePhotoUrl(user.photoUrl || user.photo_url || fallback?.photoUrl || ""),
+    verified: Boolean(user.verified ?? fallback?.verified),
+  };
+}
+
+function rememberTelegramUser(user) {
+  const normalized = normalizeTelegramUser(user, telegramUser);
+  if (!normalized?.telegramId) return null;
+  telegramUser = normalized;
+  localStorage.setItem(TELEGRAM_USER_KEY, JSON.stringify(normalized));
+  return normalized;
+}
+
+function clearTelegramSession() {
+  localStorage.removeItem(TELEGRAM_TOKEN_KEY);
+  localStorage.removeItem(TELEGRAM_USER_KEY);
+  telegramUser = null;
+}
+
 function apiHeaders(json = true) {
   const headers = {};
   if (json) headers["Content-Type"] = "application/json";
   const apiKey = value("apiKey");
   if (apiKey) headers["X-API-Key"] = apiKey;
   const telegramToken = getTelegramToken();
-  if (telegramToken) headers.Authorization = `Bearer ${telegramToken}`;
+  if (telegramToken) {
+    headers.Authorization = `Bearer ${telegramToken}`;
+    headers["X-Telegram-Session"] = telegramToken;
+  }
   return headers;
 }
 
@@ -69,6 +108,7 @@ async function requestJson(path, options = {}) {
       cache: "no-store",
     });
     const data = await response.json();
+    Object.defineProperty(data, "_httpStatus", { value: response.status, enumerable: false });
     if (render) renderJson(data);
     return data;
   } catch (error) {
@@ -155,9 +195,13 @@ function renderTelegramState() {
 
   const displayName = [telegramUser.firstName, telegramUser.lastName].filter(Boolean).join(" ")
     || (telegramUser.username ? `@${telegramUser.username}` : telegramUser.telegramId);
+  const accountLine = [
+    telegramUser.username ? `@${telegramUser.username}` : "",
+    `ID ${telegramUser.telegramId}`,
+  ].filter(Boolean).join(" · ");
   renderTelegramUserBox({
     title: displayName,
-    subtitle: `Telegram API verified · ID ${telegramUser.telegramId}`,
+    subtitle: `Telegram API verified · ${accountLine}`,
     avatar: createTelegramAvatar(telegramUser, displayName),
     authenticated: true,
   });
@@ -207,22 +251,35 @@ window.onTelegramAuth = async function onTelegramAuth(user) {
   const data = await requestJson("/api/auth/telegram", { method: "POST", payload: user });
   if (data?.ok && data?.data?.token) {
     localStorage.setItem(TELEGRAM_TOKEN_KEY, data.data.token);
-    telegramUser = data.data.user;
+    rememberTelegramUser(data.data.user);
     telegramHint.textContent = "Đã lưu phiên Telegram từ Telegram API.";
     renderTelegramState();
+    renderTelegramWidget();
     await loadRemoteSessions(false);
   }
 };
 
 async function checkTelegram(render = true) {
+  if (!getTelegramToken()) {
+    clearTelegramSession();
+    renderTelegramState();
+    return false;
+  }
+  if (!telegramUser && cachedTelegramUser() && getTelegramToken()) {
+    rememberTelegramUser(cachedTelegramUser());
+    renderTelegramState();
+  }
   const data = await requestJson("/api/auth/me", { render, busy: render });
   if (data?.ok && data?.data?.user?.verified === true) {
-    telegramUser = data.data.user;
+    rememberTelegramUser(data.data.user);
   } else {
-    telegramUser = null;
-    localStorage.removeItem(TELEGRAM_TOKEN_KEY);
-    if (data?.ok && data?.data?.user?.verified !== true) {
+    const status = Number(data?._httpStatus || 0);
+    const hasCachedSession = Boolean(getTelegramToken() && telegramUser);
+    if (status === 401 || status === 403 || (data?.ok && data?.data?.user?.verified !== true)) {
+      clearTelegramSession();
       telegramHint.textContent = "Phiên Telegram cũ chưa xác thực bằng Telegram API.";
+    } else if (hasCachedSession) {
+      telegramHint.textContent = "Đang giữ phiên Telegram đã lưu; server sẽ xác minh lại khi kết nối ổn định.";
     }
   }
   renderTelegramState();
@@ -233,8 +290,7 @@ async function logoutTelegram() {
   if (getTelegramToken()) {
     await requestJson("/api/auth/logout", { method: "POST", payload: {} });
   }
-  localStorage.removeItem(TELEGRAM_TOKEN_KEY);
-  telegramUser = null;
+  clearTelegramSession();
   sessionsCache = [];
   refreshSessions();
   renderTelegramState();
@@ -351,6 +407,9 @@ savedSessions.addEventListener("change", () => {
 apiKeyInput.addEventListener("input", () => localStorage.setItem(API_KEY, value("apiKey")));
 tokenInput.addEventListener("input", () => localStorage.setItem(ACTIVE_TOKEN_KEY, tokenInput.value.trim()));
 
+if (getTelegramToken()) {
+  telegramUser = cachedTelegramUser();
+}
 renderTelegramState();
 refreshSessions();
 loadHealth();
