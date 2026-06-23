@@ -331,7 +331,7 @@ p {
 }
 
 .action-row.three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
 }
 
 .form-grid {
@@ -493,11 +493,69 @@ body.is-busy button::after {
   height: 18px;
 }
 
+.active-session {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px;
+  gap: 14px;
+  align-items: center;
+  border: 1px solid rgba(67, 209, 159, 0.28);
+  border-radius: 8px;
+  background:
+    linear-gradient(135deg, rgba(25, 169, 116, 0.12), rgba(79, 140, 255, 0.08)),
+    rgba(255, 255, 255, 0.04);
+  padding: 14px;
+  margin-bottom: 16px;
+}
+
+.active-session span,
+.active-session small,
+.session-buttons > span {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 760;
+}
+
+.active-session strong {
+  display: block;
+  margin: 3px 0;
+  overflow-wrap: anywhere;
+}
+
 .session-toolbar {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 160px;
   gap: 14px;
   margin-bottom: 14px;
+}
+
+.session-buttons {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.session-token-button {
+  min-height: 64px;
+  padding: 10px 12px;
+  text-align: left;
+}
+
+.session-token-button strong,
+.session-token-button span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.session-token-button span {
+  color: var(--muted);
+  margin-top: 3px;
+  font-size: 13px;
+}
+
+.session-token-button.is-active {
+  border-color: rgba(67, 209, 159, 0.62);
+  background: rgba(25, 169, 116, 0.16);
+  box-shadow: 0 16px 30px rgba(25, 169, 116, 0.14);
 }
 
 .session-table-wrap {
@@ -642,7 +700,8 @@ body.is-busy button::after {
   .form-grid.three,
   .action-row.two,
   .action-row.three,
-  .session-toolbar {
+  .session-toolbar,
+  .active-session {
     grid-template-columns: 1fr;
   }
 }

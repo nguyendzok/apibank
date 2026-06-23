@@ -12,6 +12,13 @@ const sessionTableBody = document.querySelector("#sessionTableBody");
 const telegramCardTitle = document.querySelector("#telegramCardTitle");
 const checkTelegramButton = document.querySelector("#checkTelegram");
 const logoutTelegramButton = document.querySelector("#logoutTelegram");
+const mbCardTitle = document.querySelector("#mbCardTitle");
+const mbLoginPanel = document.querySelector("#mbLoginPanel");
+const activeSessionBox = document.querySelector("#activeSessionBox");
+const activeSessionName = document.querySelector("#activeSessionName");
+const activeSessionMeta = document.querySelector("#activeSessionMeta");
+const mbAccountSelect = document.querySelector("#mbAccount");
+const sessionButtons = document.querySelector("#sessionButtons");
 
 const API_KEY = "mbbank_api_key";
 const ACTIVE_TOKEN_KEY = "mbbank_active_token";
@@ -21,6 +28,8 @@ const TELEGRAM_USER_KEY = "mbbank_telegram_user";
 let telegramUser = null;
 let sessionsCache = [];
 let authConfig = {};
+let checkedAccounts = [];
+let activeMbbankSession = null;
 
 apiKeyInput.value = localStorage.getItem(API_KEY) || "";
 tokenInput.value = localStorage.getItem(ACTIVE_TOKEN_KEY) || "";
@@ -132,6 +141,55 @@ function escapeHtml(input) {
     .replaceAll('"', "&quot;");
 }
 
+function moneyText(value, currency = "VND") {
+  const raw = String(value ?? "").replace(/[^\d.-]/g, "");
+  const amount = Number(raw);
+  if (!Number.isFinite(amount)) return value ? `${value} ${currency}` : "";
+  return `${amount.toLocaleString("vi-VN")} ${currency}`;
+}
+
+function accountLabel(account) {
+  if (!account) return "Chưa chọn tài khoản";
+  const number = account.account_no || account.accountNo || "";
+  const name = account.account_name || account.accountName || account.alias || "";
+  const balance = moneyText(account.balance, account.currency || "VND");
+  if (!number && !name && !balance) return "";
+  return [number, name, balance].filter(Boolean).join(" · ");
+}
+
+function sessionAccount(session) {
+  const account = session?.account || session?.session?.account || {};
+  return {
+    account_no: session?.account_no || session?.session?.account_no || account.account_no || "",
+    account_name: session?.account_name || session?.session?.account_name || account.account_name || "",
+    alias: account.alias || "",
+    balance: account.balance,
+    currency: account.currency || "VND",
+  };
+}
+
+function renderAccountOptions(accounts, emptyText = "Không tìm thấy tài khoản MB") {
+  checkedAccounts = Array.isArray(accounts) ? accounts.filter(Boolean) : [];
+  mbAccountSelect.innerHTML = "";
+  if (!checkedAccounts.length) {
+    mbAccountSelect.disabled = true;
+    mbAccountSelect.append(new Option(emptyText, ""));
+    return;
+  }
+  mbAccountSelect.disabled = false;
+  mbAccountSelect.append(new Option("Chọn tài khoản để tạo token", ""));
+  checkedAccounts.forEach((account) => {
+    const option = new Option(accountLabel(account), account.account_no || "");
+    option.dataset.account = JSON.stringify(account);
+    mbAccountSelect.append(option);
+  });
+}
+
+function selectedAccount() {
+  const accountNo = mbAccountSelect.value;
+  return checkedAccounts.find((account) => account.account_no === accountNo) || null;
+}
+
 function safePhotoUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || ""));
@@ -183,6 +241,7 @@ function renderTelegramState() {
   telegramWidgetHost.hidden = logged;
   logoutTelegramButton.hidden = !logged;
   checkTelegramButton.hidden = logged;
+  telegramHint.hidden = logged;
 
   if (!logged) {
     renderTelegramUserBox({
@@ -205,7 +264,29 @@ function renderTelegramState() {
     avatar: createTelegramAvatar(telegramUser, displayName),
     authenticated: true,
   });
-  telegramHint.textContent = "Đã đăng nhập Telegram. Nút đăng nhập đã được thay bằng đăng xuất.";
+}
+
+function renderMbbankState() {
+  const hasSession = Boolean(activeMbbankSession || tokenInput.value.trim());
+  mbCardTitle.textContent = hasSession ? "Phiên MBBank đang dùng" : "Tạo phiên MBBank";
+  mbLoginPanel.hidden = hasSession;
+  activeSessionBox.hidden = !hasSession;
+  if (!hasSession) return;
+
+  const account = sessionAccount(activeMbbankSession);
+  activeSessionName.textContent = accountLabel(account) || "Token MBBank đang chọn";
+  activeSessionMeta.textContent = activeMbbankSession?.session_id
+    ? `Session ${activeMbbankSession.session_id}`
+    : "Token đang lưu trong trình duyệt";
+}
+
+function setActiveMbbankSession(session, token = "") {
+  activeMbbankSession = session || null;
+  if (token) {
+    tokenInput.value = token;
+    localStorage.setItem(ACTIVE_TOKEN_KEY, token);
+  }
+  renderMbbankState();
 }
 
 function clearTelegramWidget() {
@@ -252,7 +333,6 @@ window.onTelegramAuth = async function onTelegramAuth(user) {
   if (data?.ok && data?.data?.token) {
     localStorage.setItem(TELEGRAM_TOKEN_KEY, data.data.token);
     rememberTelegramUser(data.data.user);
-    telegramHint.textContent = "Đã lưu phiên Telegram từ Telegram API.";
     renderTelegramState();
     renderTelegramWidget();
     await loadRemoteSessions(false);
@@ -298,17 +378,39 @@ async function logoutTelegram() {
 }
 
 function tokenPayload() {
+  const account = selectedAccount();
   return {
     mode: "real",
     bank: value("bank") || "MB",
     username: value("username"),
     password: value("password"),
+    account_no: account?.account_no || mbAccountSelect.value,
     ttl_days: numberValue("ttlDays", 30),
     timeout: numberValue("timeout", 25),
     retry_times: numberValue("retryTimes", 6),
-    validate: document.querySelector("#validateLogin").checked,
     save: true,
   };
+}
+
+async function checkMbbankAccounts() {
+  const payload = {
+    mode: "real",
+    bank: value("bank") || "MB",
+    username: value("username"),
+    password: value("password"),
+    timeout: numberValue("timeout", 25),
+    retry_times: numberValue("retryTimes", 6),
+  };
+  if (!payload.username || !payload.password) {
+    renderJson({ ok: false, error: { type: "ValidationError", message: "Nhập username và mật khẩu MB trước." } });
+    return;
+  }
+  const data = await requestJson("/api/accounts", { method: "POST", payload });
+  const accounts = data?.data?.accounts || [];
+  renderAccountOptions(accounts);
+  if (accounts.length) {
+    mbAccountSelect.focus();
+  }
 }
 
 async function createMbbankToken() {
@@ -316,50 +418,93 @@ async function createMbbankToken() {
     renderJson({ ok: false, error: { type: "Unauthorized", message: "Đăng nhập Telegram API trước khi lưu phiên MBBank." } });
     return;
   }
+  if (!selectedAccount()) {
+    renderJson({ ok: false, error: { type: "ValidationError", message: "Bấm Kiểm tra tài khoản và chọn một tài khoản MB trước." } });
+    return;
+  }
   const data = await requestJson("/api/session", { method: "POST", payload: tokenPayload() });
   const token = data?.data?.token;
   if (token) {
-    tokenInput.value = token;
-    localStorage.setItem(ACTIVE_TOKEN_KEY, token);
+    const savedSession = data?.data?.saved_session || { token, session: data?.data?.session };
+    setActiveMbbankSession(savedSession, token);
+    document.querySelector("#password").value = "";
     await loadRemoteSessions(false);
   }
 }
 
 function sessionLabel(item) {
-  return `${item.bank || "MB"} - ${item.username_masked || "token"} - ${item.mode || "real"}`;
+  const account = sessionAccount(item);
+  return `${item.bank || "MB"} · ${account.account_no || item.username_masked || "token"}`;
 }
 
 function refreshSessions() {
   savedSessions.innerHTML = '<option value="">Chọn phiên đã lưu</option>';
+  sessionButtons.innerHTML = "";
   sessionTableBody.innerHTML = "";
 
   if (!sessionsCache.length) {
-    sessionTableBody.innerHTML = '<tr><td colspan="4">Chưa có phiên trong MongoDB.</td></tr>';
+    sessionButtons.innerHTML = "<span>Chưa có phiên</span>";
+    sessionTableBody.innerHTML = '<tr><td colspan="4">Chưa có phiên</td></tr>';
     return;
   }
 
   sessionsCache.forEach((item) => {
+    const account = sessionAccount(item);
     const option = document.createElement("option");
     option.value = item.session_id;
     option.textContent = sessionLabel(item);
     savedSessions.appendChild(option);
 
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "session-token-button";
+    button.dataset.sessionId = item.session_id;
+    button.innerHTML = `
+      <strong>${escapeHtml(account.account_no || item.username_masked || "MBBank")}</strong>
+      <span>${escapeHtml(account.account_name || account.alias || item.bank || "MB")}</span>
+    `;
+    button.addEventListener("click", () => selectSavedSession(item));
+    sessionButtons.appendChild(button);
+
     const row = document.createElement("tr");
     row.innerHTML = `
       <td>${escapeHtml(item.bank || "MB")}</td>
-      <td>${escapeHtml(item.username_masked || "")}</td>
+      <td>${escapeHtml(account.account_no || item.username_masked || "")}</td>
       <td><span class="mode-chip">active</span></td>
       <td>${escapeHtml(item.expires_at || "")}</td>
     `;
     sessionTableBody.appendChild(row);
   });
+  highlightActiveSessionButton();
+}
+
+function highlightActiveSessionButton() {
+  const activeId = activeMbbankSession?.session_id || savedSessions.value;
+  sessionButtons.querySelectorAll(".session-token-button").forEach((button) => {
+    button.classList.toggle("is-active", Boolean(activeId && button.dataset.sessionId === activeId));
+  });
+}
+
+function selectSavedSession(item) {
+  if (!item?.token) return;
+  savedSessions.value = item.session_id;
+  setActiveMbbankSession(item, item.token);
+  renderJson({ ok: true, action: "session.selected", data: { session: item, endpoints: { balance: "/api/balance?token=<token>", history_10: "/api/transaction-history?token=<token>" } } });
+  highlightActiveSessionButton();
 }
 
 async function loadRemoteSessions(render = true) {
   const data = await requestJson("/api/sessions", { render, busy: render });
   if (data?.ok && Array.isArray(data?.data?.sessions)) {
     sessionsCache = data.data.sessions;
+    const currentToken = tokenInput.value.trim();
+    const matched = currentToken ? sessionsCache.find((session) => session.token === currentToken) : null;
+    if (matched) {
+      activeMbbankSession = matched;
+      savedSessions.value = matched.session_id;
+    }
     refreshSessions();
+    renderMbbankState();
   }
   return data;
 }
@@ -371,7 +516,35 @@ async function revokeSession() {
     return;
   }
   await requestJson("/api/session/revoke", { method: "POST", payload: { session_id: sessionId } });
+  if (activeMbbankSession?.session_id === sessionId) {
+    activeMbbankSession = null;
+    tokenInput.value = "";
+    localStorage.removeItem(ACTIVE_TOKEN_KEY);
+  }
   await loadRemoteSessions(false);
+  renderMbbankState();
+}
+
+function activeToken() {
+  return tokenInput.value.trim();
+}
+
+async function checkBalance() {
+  const token = activeToken();
+  if (!token) {
+    renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa chọn token MBBank." } });
+    return;
+  }
+  await requestJson(`/api/balance?token=${encodeURIComponent(token)}`);
+}
+
+async function checkTransactionHistory() {
+  const token = activeToken();
+  if (!token) {
+    renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa chọn token MBBank." } });
+    return;
+  }
+  await requestJson(`/api/transaction-history?limit=10&token=${encodeURIComponent(token)}`);
 }
 
 async function loadHealth() {
@@ -382,6 +555,7 @@ async function loadHealth() {
 
 checkTelegramButton.addEventListener("click", () => checkTelegram(true));
 logoutTelegramButton.addEventListener("click", logoutTelegram);
+document.querySelector("#checkAccounts").addEventListener("click", checkMbbankAccounts);
 document.querySelector("#createToken").addEventListener("click", createMbbankToken);
 document.querySelector("#sessionInfo").addEventListener("click", async () => {
   const token = tokenInput.value.trim();
@@ -391,6 +565,15 @@ document.querySelector("#sessionInfo").addEventListener("click", async () => {
   }
   await requestJson(`/api/session/info?token=${encodeURIComponent(token)}`);
 });
+document.querySelector("#checkBalance").addEventListener("click", checkBalance);
+document.querySelector("#checkHistory").addEventListener("click", checkTransactionHistory);
+document.querySelector("#newMbbankSession").addEventListener("click", () => {
+  activeMbbankSession = null;
+  tokenInput.value = "";
+  localStorage.removeItem(ACTIVE_TOKEN_KEY);
+  renderMbbankState();
+  highlightActiveSessionButton();
+});
 document.querySelector("#copyToken").addEventListener("click", async () => navigator.clipboard.writeText(tokenInput.value.trim()));
 document.querySelector("#loadSessions").addEventListener("click", () => loadRemoteSessions(true));
 document.querySelector("#revokeSession").addEventListener("click", revokeSession);
@@ -398,20 +581,21 @@ document.querySelector("#copyJson").addEventListener("click", async () => naviga
 
 savedSessions.addEventListener("change", () => {
   const item = sessionsCache.find((session) => session.session_id === savedSessions.value);
-  if (item?.token) {
-    tokenInput.value = item.token;
-    localStorage.setItem(ACTIVE_TOKEN_KEY, item.token);
-  }
+  if (item?.token) selectSavedSession(item);
 });
 
 apiKeyInput.addEventListener("input", () => localStorage.setItem(API_KEY, value("apiKey")));
 tokenInput.addEventListener("input", () => localStorage.setItem(ACTIVE_TOKEN_KEY, tokenInput.value.trim()));
+["username", "password"].forEach((id) => {
+  document.querySelector(`#${id}`).addEventListener("input", () => renderAccountOptions([], "Bấm kiểm tra tài khoản trước"));
+});
 
 if (getTelegramToken()) {
   telegramUser = cachedTelegramUser();
 }
 renderTelegramState();
 refreshSessions();
+renderMbbankState();
 loadHealth();
 loadAuthConfig();
 checkTelegram(false).then((ok) => {

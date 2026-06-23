@@ -57,57 +57,76 @@
             <div class="card-head">
               <div>
                 <span class="eyebrow">MBBank</span>
-                <h2>Lưu phiên hoạt động</h2>
+                <h2 id="mbCardTitle">Tạo phiên MBBank</h2>
               </div>
             </div>
 
-            <div class="form-grid two">
-              <label>
-                <span>API key server</span>
-                <input id="apiKey" type="password" placeholder="X-API-Key nếu có" />
-              </label>
-              <label>
-                <span>Ngân hàng</span>
-                <select id="bank">
-                  <option value="MB">MBBank</option>
+            <div class="active-session" id="activeSessionBox" hidden>
+              <div>
+                <span>Phiên đang chọn</span>
+                <strong id="activeSessionName">Chưa chọn phiên</strong>
+                <small id="activeSessionMeta">Token sẽ tự dùng tài khoản MB đã lưu.</small>
+              </div>
+              <button id="newMbbankSession">Tạo phiên khác</button>
+            </div>
+
+            <div id="mbLoginPanel">
+              <div class="form-grid two">
+                <label>
+                  <span>API key server</span>
+                  <input id="apiKey" type="password" placeholder="X-API-Key nếu có" />
+                </label>
+                <label>
+                  <span>Ngân hàng</span>
+                  <select id="bank">
+                    <option value="MB">MBBank</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-grid two">
+                <label>
+                  <span>Tên đăng nhập MB</span>
+                  <input id="username" autocomplete="username" placeholder="Username app MB" />
+                </label>
+                <label>
+                  <span>Mật khẩu MB</span>
+                  <input id="password" type="password" autocomplete="current-password" placeholder="Mật khẩu MB" />
+                </label>
+              </div>
+
+              <div class="form-grid three">
+                <label>
+                  <span>Hạn token</span>
+                  <input id="ttlDays" type="number" min="1" max="365" value="30" />
+                </label>
+                <label>
+                  <span>Timeout</span>
+                  <input id="timeout" type="number" min="5" max="120" value="25" />
+                </label>
+                <label>
+                  <span>Thử captcha</span>
+                  <input id="retryTimes" type="number" min="1" max="30" value="6" />
+                </label>
+              </div>
+
+              <div class="action-row two">
+                <button id="checkAccounts">Kiểm tra tài khoản</button>
+                <button class="primary" id="createToken">Tạo và lưu phiên</button>
+              </div>
+
+              <label id="accountSelectPanel">
+                <span>Chọn tài khoản MB</span>
+                <select id="mbAccount" disabled>
+                  <option value="">Bấm kiểm tra tài khoản trước</option>
                 </select>
               </label>
             </div>
 
-            <div class="form-grid two">
-              <label>
-                <span>Tên đăng nhập MB</span>
-                <input id="username" autocomplete="username" placeholder="Username app MB" />
-              </label>
-              <label>
-                <span>Mật khẩu MB</span>
-                <input id="password" type="password" autocomplete="current-password" placeholder="Mật khẩu MB" />
-              </label>
-            </div>
-
-            <div class="form-grid three">
-              <label>
-                <span>Hạn token</span>
-                <input id="ttlDays" type="number" min="1" max="365" value="30" />
-              </label>
-              <label>
-                <span>Timeout</span>
-                <input id="timeout" type="number" min="5" max="120" value="25" />
-              </label>
-              <label>
-                <span>Thử captcha</span>
-                <input id="retryTimes" type="number" min="1" max="30" value="6" />
-              </label>
-            </div>
-
-            <label class="checkline">
-              <input id="validateLogin" type="checkbox" checked />
-              <span>Kiểm tra đăng nhập thật trước khi lưu phiên</span>
-            </label>
-
             <div class="action-row three">
-              <button class="primary" id="createToken">Tạo và lưu phiên</button>
               <button id="sessionInfo">Kiểm tra token</button>
+              <button id="checkBalance">Kiểm tra số dư</button>
+              <button id="checkHistory">Lịch sử 10 GD</button>
               <button id="copyToken">Copy token</button>
             </div>
 
@@ -130,10 +149,13 @@
 
             <div class="session-toolbar">
               <label>
-                <span>Chọn phiên</span>
-                <select id="savedSessions">
+                <span>Token đã lưu</span>
+                <select id="savedSessions" hidden>
                   <option value="">Chưa có phiên</option>
                 </select>
+                <div class="session-buttons" id="sessionButtons">
+                  <span>Chưa có phiên</span>
+                </div>
               </label>
               <button id="revokeSession">Thu hồi phiên</button>
             </div>
@@ -150,7 +172,7 @@
                 </thead>
                 <tbody id="sessionTableBody">
                   <tr>
-                    <td colspan="4">Đăng nhập Telegram để tải phiên.</td>
+                    <td colspan="4">Chưa có phiên</td>
                   </tr>
                 </tbody>
               </table>

@@ -75,6 +75,7 @@ MONGO_LOCK = threading.RLock()
 TELEGRAM_BOT_IDENTITY_CACHE: dict[str, Any] = {"token": "", "username": "", "error": "", "checked_at": 0.0}
 
 API_ROUTE_ACTIONS = {
+    "/api/accounts": "accounts",
     "/api/balance": "balance",
     "/api/userinfo": "userinfo",
     "/api/transaction-history": "transaction_history",
@@ -87,6 +88,7 @@ API_ROUTE_ACTIONS = {
 }
 
 READ_ONLY_ENDPOINTS = {
+    "accounts": "/api/accounts",
     "balance": "/api/balance",
     "userinfo": "/api/userinfo",
     "transaction_history": "/api/transaction-history",
@@ -702,12 +704,104 @@ def normalize_bank(body: dict[str, Any]) -> str:
     return bank
 
 
+def account_number_from_body(body: dict[str, Any]) -> str:
+    return str(
+        body.get("account_no")
+        or body.get("accountNo")
+        or body.get("selected_account")
+        or body.get("selectedAccount")
+        or body.get("acctNo")
+        or ""
+    ).strip()
+
+
+def account_public_info(account: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(account, dict):
+        return None
+    account_no = str(account.get("acctNo") or account.get("accountNo") or account.get("account_no") or "").strip()
+    return {
+        "account_no": account_no,
+        "account_name": str(account.get("acctNm") or account.get("accountName") or account.get("name") or "").strip(),
+        "alias": str(account.get("acctAlias") or account.get("alias") or "").strip(),
+        "currency": str(account.get("ccyCd") or account.get("currency") or "VND").strip(),
+        "balance": account.get("currentBalance") or account.get("availableBalance") or account.get("balance"),
+        "raw": to_jsonable(account),
+    }
+
+
+def accounts_from_balance(balance: Any) -> list[dict[str, Any]]:
+    balance_json = to_jsonable(balance)
+    accounts = balance_json.get("acct_list") if isinstance(balance_json, dict) else []
+    if not isinstance(accounts, list):
+        return []
+    return [account for account in accounts if isinstance(account, dict)]
+
+
+def find_account(accounts: list[dict[str, Any]], account_no: str) -> dict[str, Any] | None:
+    wanted = str(account_no or "").strip()
+    if not wanted:
+        return None
+    for account in accounts:
+        if str(account.get("acctNo") or account.get("accountNo") or "").strip() == wanted:
+            return account
+    return None
+
+
+def filter_balance_for_account(balance: Any, account_no: str) -> dict[str, Any]:
+    balance_json = to_jsonable(balance)
+    if not account_no:
+        return balance_json
+    accounts = accounts_from_balance(balance_json)
+    account = find_account(accounts, account_no)
+    if not account:
+        raise ValueError("Tai khoan da chon khong nam trong danh sach tai khoan MB cua user nay.")
+    selected = account_public_info(account)
+    balance_json["acct_list"] = [account]
+    balance_json["selectedAccount"] = selected
+    balance_json["selected_account"] = selected
+    if selected and selected.get("balance") is not None:
+        balance_json["totalBalanceEquivalent"] = selected["balance"]
+    return balance_json
+
+
+def transaction_timestamp(transaction: dict[str, Any]) -> float:
+    raw = str(transaction.get("transactionDate") or transaction.get("postingDate") or "").strip()
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(raw[:19], fmt).timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+def limit_transaction_history(history: Any, limit: int, account_no: str = "") -> dict[str, Any]:
+    history_json = to_jsonable(history)
+    if not isinstance(history_json, dict):
+        return {"transactionHistoryList": [], "raw": history_json}
+    transactions = history_json.get("transactionHistoryList")
+    if not isinstance(transactions, list):
+        transactions = []
+    sorted_transactions = sorted(
+        [item for item in transactions if isinstance(item, dict)],
+        key=transaction_timestamp,
+        reverse=True,
+    )
+    history_json["transactionHistoryList"] = sorted_transactions[:limit]
+    history_json["limit"] = limit
+    if account_no:
+        history_json["accountNo"] = account_no
+    return history_json
+
+
 def session_public_info(session: dict[str, Any]) -> dict[str, Any]:
     return {
         "version": session.get("v"),
         "mode": session.get("mode"),
         "bank": session.get("bank"),
         "bank_info": SUPPORTED_BANKS.get(str(session.get("bank") or "MB"), SUPPORTED_BANKS["MB"]),
+        "account_no": session.get("account_no"),
+        "account_name": session.get("account_name"),
+        "account": session.get("account"),
         "username_masked": mask_value(str(session.get("username") or "")),
         "timeout": session.get("timeout"),
         "retry_times": session.get("retry_times"),
@@ -722,6 +816,9 @@ def doc_public_session(doc: dict[str, Any], include_token: bool = False) -> dict
         "session_id": str(doc.get("_id") or doc.get("sessionId") or ""),
         "bank": doc.get("bank") or session.get("bank"),
         "mode": doc.get("mode") or session.get("mode"),
+        "account_no": doc.get("accountNo") or session.get("account_no"),
+        "account_name": doc.get("accountName") or session.get("account_name"),
+        "account": doc.get("account") or session.get("account"),
         "username_masked": doc.get("usernameMasked") or session.get("username_masked"),
         "created_at": to_jsonable(doc.get("createdAt")),
         "expires_at": to_jsonable(doc.get("expiresAt")),
@@ -749,6 +846,9 @@ def save_mbbank_session(token: str, session: dict[str, Any], telegram_user: dict
         "token": token,
         "bank": session.get("bank"),
         "mode": session.get("mode"),
+        "accountNo": session.get("account_no"),
+        "accountName": session.get("account_name"),
+        "account": session.get("account"),
         "usernameMasked": mask_value(str(session.get("username") or "")),
         "session": session_public_info(session),
         "createdAt": now,
@@ -831,6 +931,9 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
     password = str(body.get("password") or "")
     if mode == "real" and not password:
         raise ValueError("Thieu mat khau de tao token API that.")
+    account_no = account_number_from_body(body)
+    if mode == "real" and not account_no:
+        raise ValueError("Hay bam Kiem tra tai khoan, chon mot tai khoan MB, roi moi tao phien.")
     ttl_days = read_int(body, "ttl_days", default=DEFAULT_TOKEN_TTL_DAYS, minimum=1, maximum=365)
     created_at = time.time()
     session = {
@@ -839,6 +942,9 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
         "bank": bank,
         "username": username,
         "password": password,
+        "account_no": account_no,
+        "account_name": "",
+        "account": None,
         "timeout": read_float(body, "timeout", default=25.0, minimum=5.0, maximum=120.0),
         "retry_times": read_int(body, "retry_times", default=6, minimum=1, maximum=30),
         "created_at": created_at,
@@ -846,17 +952,30 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
     }
 
     validation: dict[str, Any] | None = None
-    validate = bool(body.get("validate", mode == "real"))
-    if validate and mode == "real":
-        balance = real_action("balance", session)
+    if mode == "real":
+        mb = make_client(session)
+        balance = mb.getBalance()
         balance_json = to_jsonable(balance)
-        accounts = balance_json.get("acct_list") if isinstance(balance_json, dict) else None
+        accounts = accounts_from_balance(balance_json)
+        selected_account = find_account(accounts, account_no)
+        if not selected_account:
+            raise ValueError("Tai khoan da chon khong thuoc user MB nay. Hay bam Kiem tra tai khoan lai.")
+        account_info = account_public_info(selected_account) or {}
+        session["account_no"] = account_info.get("account_no") or account_no
+        session["account_name"] = account_info.get("account_name") or account_info.get("alias") or ""
+        session["account"] = account_info
         validation = {
             "ok": True,
-            "action": "balance",
-            "account_count": len(accounts) if isinstance(accounts, list) else None,
-            "first_account": accounts[0].get("acctNo") if isinstance(accounts, list) and accounts else None,
+            "action": "accounts",
+            "account_count": len(accounts),
+            "selected_account": account_info,
         }
+    elif not session["account_no"]:
+        mock_list = mock_accounts(session)["accounts"]
+        account_info = mock_list[0]
+        session["account_no"] = str(account_info.get("account_no") or "")
+        session["account_name"] = str(account_info.get("account_name") or account_info.get("alias") or "")
+        session["account"] = account_info
 
     raw = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     token = token_cipher().encrypt(raw).decode("ascii")
@@ -873,6 +992,7 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
         "usage": {
             "header": "X-MBBank-Token: <token>",
             "query": "/api/balance?token=<token>",
+            "history_10": "/api/transaction-history?token=<token>",
             "body": {"token": "<token>"},
         },
         "endpoints": READ_ONLY_ENDPOINTS,
@@ -1030,12 +1150,27 @@ def mock_account(username: str = "0123456789") -> dict[str, Any]:
 
 def mock_balance(body: dict[str, Any]) -> dict[str, Any]:
     username = str(body.get("username") or "0123456789").strip()
+    account_no = account_number_from_body(body) or username
+    account = mock_account(account_no)
     return {
         "refNo": mock_ref(),
-        "acct_list": [mock_account(username)],
+        "acct_list": [account],
+        "selectedAccount": account_public_info(account),
         "internationalAcctList": [],
         "totalBalanceEquivalent": "12500000",
         "currencyEquivalent": "VND",
+    }
+
+
+def mock_accounts(body: dict[str, Any]) -> dict[str, Any]:
+    username = str(body.get("username") or "0123456789").strip()
+    primary = mock_account(username if username.isdigit() else "0123456789")
+    secondary = mock_account("777700001111")
+    secondary["acctAlias"] = "Tai khoan phu"
+    secondary["currentBalance"] = "4200000"
+    return {
+        "accounts": [account_public_info(primary), account_public_info(secondary)],
+        "raw": {"acct_list": [primary, secondary]},
     }
 
 
@@ -1056,55 +1191,37 @@ def mock_userinfo(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def mock_transaction_history(body: dict[str, Any]) -> dict[str, Any]:
-    account_no = str(body.get("accountNo") or body.get("username") or "0123456789").strip()
+    account_no = account_number_from_body(body) or str(body.get("username") or "0123456789").strip()
+    limit = read_int(body, "limit", default=10, minimum=1, maximum=50)
     today = dt.datetime.now()
-    return {
-        "refNo": mock_ref(),
-        "transactionHistoryList": [
+    transactions = []
+    for index in range(limit):
+        transaction_time = today - dt.timedelta(hours=index * 5)
+        is_credit = index % 2 == 0
+        transactions.append(
             {
-                "postingDate": today.strftime("%d/%m/%Y"),
-                "transactionDate": today.strftime("%d/%m/%Y %H:%M:%S"),
+                "postingDate": transaction_time.strftime("%d/%m/%Y"),
+                "transactionDate": transaction_time.strftime("%d/%m/%Y %H:%M:%S"),
                 "accountNo": account_no,
-                "creditAmount": "250000",
-                "debitAmount": "0",
+                "creditAmount": str(250000 + index * 10000) if is_credit else "0",
+                "debitAmount": "0" if is_credit else str(100000 + index * 5000),
                 "currency": "VND",
-                "description": "MOCK NAP TIEN TEST API",
+                "description": "MOCK NAP TIEN TEST API" if is_credit else "MOCK THANH TOAN TEST API",
                 "addDescription": "Giao dich mock",
-                "availableBalance": "12750000",
-                "beneficiaryAccount": "",
+                "availableBalance": str(12750000 - index * 75000),
+                "beneficiaryAccount": "" if is_credit else "0987654321",
                 "refNo": mock_ref("TXN"),
-                "benAccountName": "",
+                "benAccountName": "" if is_credit else "CONG TY TEST",
                 "bankName": "MB",
-                "benAccountNo": "",
+                "benAccountNo": "" if is_credit else "0987654321",
                 "dueDate": "",
                 "docId": mock_ref("DOC"),
-                "transactionType": "CREDIT",
+                "transactionType": "CREDIT" if is_credit else "DEBIT",
                 "pos": "",
                 "tracingType": "",
-            },
-            {
-                "postingDate": (today - dt.timedelta(days=1)).strftime("%d/%m/%Y"),
-                "transactionDate": (today - dt.timedelta(days=1)).strftime("%d/%m/%Y %H:%M:%S"),
-                "accountNo": account_no,
-                "creditAmount": "0",
-                "debitAmount": "100000",
-                "currency": "VND",
-                "description": "MOCK THANH TOAN TEST API",
-                "addDescription": "Giao dich mock",
-                "availableBalance": "12500000",
-                "beneficiaryAccount": "0987654321",
-                "refNo": mock_ref("TXN"),
-                "benAccountName": "CONG TY TEST",
-                "bankName": "MB",
-                "benAccountNo": "0987654321",
-                "dueDate": "",
-                "docId": mock_ref("DOC"),
-                "transactionType": "DEBIT",
-                "pos": "",
-                "tracingType": "",
-            },
-        ],
-    }
+            }
+        )
+    return {"refNo": mock_ref(), "accountNo": account_no, "limit": limit, "transactionHistoryList": transactions}
 
 
 def mock_card_list() -> dict[str, Any]:
@@ -1321,6 +1438,7 @@ def mock_account_name(body: dict[str, Any]) -> dict[str, Any]:
 
 def mock_action(action: str, body: dict[str, Any]) -> dict[str, Any]:
     actions = {
+        "accounts": lambda: mock_accounts(body),
         "balance": lambda: mock_balance(body),
         "userinfo": lambda: mock_userinfo(body),
         "transaction_history": lambda: mock_transaction_history(body),
@@ -1601,16 +1719,23 @@ def poller_status(body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 def real_action(action: str, body: dict[str, Any]) -> Any:
     mb = make_client(body)
+    if action == "accounts":
+        balance = mb.getBalance()
+        accounts = accounts_from_balance(balance)
+        return {"accounts": [account_public_info(account) for account in accounts], "raw": to_jsonable(balance)}
     if action == "balance":
-        return mb.getBalance()
+        account_no = account_number_from_body(body)
+        return filter_balance_for_account(mb.getBalance(), account_no)
     if action == "userinfo":
         return mb.userinfo()
     if action == "transaction_history":
         days = read_int(body, "days", default=30, minimum=1, maximum=90)
+        limit = read_int(body, "limit", default=10, minimum=1, maximum=50)
         to_date = dt.datetime.now()
         from_date = to_date - dt.timedelta(days=days)
-        account_no = str(body.get("accountNo") or "").strip() or None
-        return mb.getTransactionAccountHistory(accountNo=account_no, from_date=from_date, to_date=to_date)
+        account_no = account_number_from_body(body)
+        history = mb.getTransactionAccountHistory(accountNo=account_no or None, from_date=from_date, to_date=to_date)
+        return limit_transaction_history(history, limit, account_no)
     if action == "card_list":
         return mb.getCardList()
     if action == "saving_list":
