@@ -605,6 +605,7 @@ function buildApiDocs() {
   const token = activeToken() || SAMPLE_PUBLIC_TOKEN;
   const withToken = (path) => `${baseUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
   const historyDirectUrl = `${baseUrl}/historyapimbb/${encodeURIComponent(token)}`;
+  const historyRefreshUrl = `${historyDirectUrl}?refresh=1`;
   const historySample = {
     totalRows: "23",
     maxAcentrysmo: "15400380592",
@@ -660,6 +661,12 @@ function buildApiDocs() {
     polling: {
       enabled: false,
       note: "Web không tự check mỗi 5 giây. API chỉ chạy khi bạn bấm nút hoặc gọi link có token hợp lệ.",
+    },
+    history_cache: {
+      enabled: true,
+      default_seconds: 15,
+      env: "MBBANK_HISTORY_CACHE_SECONDS",
+      note: "Endpoint /historyapimbb/<token> trả nhanh bằng cache MongoDB. Thêm ?refresh=1 nếu muốn bỏ cache và lấy mới từ MB ngay.",
     },
     endpoints: {
       health: {
@@ -738,8 +745,10 @@ function buildApiDocs() {
         title: "Lịch sử 10 giao dịch gần nhất",
         url: historyDirectUrl,
         display: `GET ${historyDirectUrl}`,
+        refresh_url: historyRefreshUrl,
+        refresh_display: `GET ${historyRefreshUrl}`,
         token_required: true,
-        note: "Endpoint này trả thẳng JSON lịch sử theo format transactionInfos, không bọc ok/data.",
+        note: "Endpoint này trả thẳng JSON lịch sử theo format transactionInfos, không bọc ok/data. Response nhanh nhờ cache MongoDB ngắn hạn.",
         sample_response: historySample,
       },
       transaction_history_10_api: {

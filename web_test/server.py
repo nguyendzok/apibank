@@ -113,6 +113,7 @@ SUPPORTED_BANKS = {
 
 TOKEN_VERSION = 1
 DEFAULT_TOKEN_TTL_DAYS = 30
+DEFAULT_HISTORY_CACHE_SECONDS = 15
 TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s]+")
 TELEGRAM_AUTH_MAX_AGE_SECONDS = 24 * 60 * 60
 TELEGRAM_LOGIN_CODE_TTL_SECONDS = 5 * 60
@@ -217,6 +218,17 @@ def configured_mongo_db_name() -> str:
     return "mbbank_gateway"
 
 
+def configured_history_cache_seconds() -> int:
+    raw = os.environ.get("MBBANK_HISTORY_CACHE_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_HISTORY_CACHE_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_HISTORY_CACHE_SECONDS
+    return max(0, min(300, value))
+
+
 def mongo_enabled() -> bool:
     return bool(configured_mongo_uri())
 
@@ -254,6 +266,8 @@ def ensure_mongo_indexes() -> None:
         db.telegram_login_codes.create_index([("status", ASCENDING)])
         db.telegram_login_codes.create_index([("expiresAt", ASCENDING)])
         db.bot_state.create_index([("key", ASCENDING)], unique=True)
+        db.mbbank_history_cache.create_index([("cacheKey", ASCENDING)], unique=True)
+        db.mbbank_history_cache.create_index([("expiresAt", ASCENDING)], expireAfterSeconds=0)
         MONGO_INDEXES_READY = True
 
 
@@ -947,6 +961,75 @@ def format_transaction_history(history: Any, limit: int, account_no: str = "") -
         "maxAcentrysmo": str(history_json.get("maxAcentrysmo") or (max(numeric_ids) if numeric_ids else "")),
         "transactionInfos": transaction_infos,
     }
+
+
+def history_cache_key(token: str, *, account_no: str, limit: int, days: int) -> str:
+    return hash_text(f"history:{token}:{account_no}:{limit}:{days}")
+
+
+def cache_bypass_requested(body: dict[str, Any]) -> bool:
+    raw = str(
+        body.get("refresh")
+        or body.get("fresh")
+        or body.get("no_cache")
+        or body.get("nocache")
+        or ""
+    ).strip().lower()
+    return raw in {"1", "true", "yes", "y", "on"}
+
+
+def read_history_cache(token: str, *, account_no: str, limit: int, days: int) -> dict[str, Any] | None:
+    if not mongo_enabled() or not token:
+        return None
+    try:
+        ensure_mongo_indexes()
+        now = mongo_now()
+        doc = get_mongo_db().mbbank_history_cache.find_one(
+            {
+                "cacheKey": history_cache_key(token, account_no=account_no, limit=limit, days=days),
+                "expiresAt": {"$gt": now},
+            },
+            {"_id": 0, "data": 1},
+        )
+        data = doc.get("data") if isinstance(doc, dict) else None
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_history_cache(
+    token: str,
+    *,
+    account_no: str,
+    limit: int,
+    days: int,
+    data: dict[str, Any],
+    cache_seconds: int,
+) -> None:
+    if not mongo_enabled() or not token or cache_seconds <= 0:
+        return
+    try:
+        ensure_mongo_indexes()
+        now = mongo_now()
+        expires_at = now + dt.timedelta(seconds=cache_seconds)
+        get_mongo_db().mbbank_history_cache.update_one(
+            {"cacheKey": history_cache_key(token, account_no=account_no, limit=limit, days=days)},
+            {
+                "$set": {
+                    "tokenHash": hash_text(token),
+                    "accountNo": account_no,
+                    "limit": limit,
+                    "days": days,
+                    "data": to_jsonable(data),
+                    "updatedAt": now,
+                    "expiresAt": expires_at,
+                },
+                "$setOnInsert": {"createdAt": now},
+            },
+            upsert=True,
+        )
+    except Exception:
+        pass
 
 
 def session_public_info(session: dict[str, Any]) -> dict[str, Any]:
@@ -2270,12 +2353,24 @@ class ApiHandler(BaseHTTPRequestHandler):
         message = TOKEN_LOG_RE.sub(r"\1***", message)
         sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), message))
 
-    def send_json(self, status: int, payload: dict[str, Any]) -> None:
-        raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    def send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        compact: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        if compact:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        else:
+            raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -2364,8 +2459,45 @@ class ApiHandler(BaseHTTPRequestHandler):
         if token_info is None:
             raise ValueError("Token khong hop le hoac khong tim thay phien MB da luu.")
         mode = str(body.get("mode") or "real").lower()
+        limit = read_int(body, "limit", default=10, minimum=1, maximum=50)
+        days = read_int(body, "days", default=30, minimum=1, maximum=90)
+        account_no = account_number_from_body(body)
+        cache_seconds = read_int(
+            body,
+            "cache_seconds",
+            default=configured_history_cache_seconds(),
+            minimum=0,
+            maximum=300,
+        )
+        if mode == "real" and cache_seconds > 0 and not cache_bypass_requested(body):
+            cached = read_history_cache(token, account_no=account_no, limit=limit, days=days)
+            if cached is not None:
+                self.send_json(
+                    HTTPStatus.OK,
+                    cached,
+                    compact=True,
+                    extra_headers={"X-MBBank-Cache": "HIT", "X-MBBank-Cache-Seconds": str(cache_seconds)},
+                )
+                return
         data = mock_action("transaction_history", body) if mode == "mock" else real_action("transaction_history", body)
-        self.send_json(HTTPStatus.OK, data)
+        if mode == "real":
+            write_history_cache(
+                token,
+                account_no=account_no,
+                limit=limit,
+                days=days,
+                data=data,
+                cache_seconds=cache_seconds,
+            )
+        self.send_json(
+            HTTPStatus.OK,
+            data,
+            compact=True,
+            extra_headers={
+                "X-MBBank-Cache": "BYPASS" if cache_bypass_requested(body) else "MISS",
+                "X-MBBank-Cache-Seconds": str(cache_seconds),
+            },
+        )
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
