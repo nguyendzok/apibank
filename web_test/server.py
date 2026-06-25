@@ -102,6 +102,10 @@ READ_ONLY_ENDPOINTS = {
     "account_name": "/api/account-name",
 }
 
+MBBANK_TRANSACTION_HISTORY_URL = (
+    "https://online.mbbank.com.vn/api/retail-transactionms/transactionms/get-account-transaction-history"
+)
+
 SUPPORTED_BANKS = {
     "MB": {
         "code": "MB",
@@ -796,7 +800,17 @@ def filter_balance_for_account(balance: Any, account_no: str) -> dict[str, Any]:
 
 
 def transaction_timestamp(transaction: dict[str, Any]) -> float:
-    raw = str(transaction.get("transactionDate") or transaction.get("postingDate") or "").strip()
+    raw = str(
+        transaction.get("transactionDate")
+        or transaction.get("postingDate")
+        or transaction.get("bookingDate")
+        or transaction.get("valueDate")
+        or transaction.get("txnDate")
+        or ""
+    ).strip()
+    txn_time = str(transaction.get("txnTime") or "").strip()
+    if txn_time and re.fullmatch(r"\d{2}:\d{2}:\d{2}", txn_time) and re.fullmatch(r"\d{2}/\d{2}/\d{4}", raw):
+        raw = f"{raw} {txn_time}"
     for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%Y%m%d"):
         try:
             sample = raw[:19] if "%H" in fmt else raw[:10]
@@ -868,9 +882,10 @@ def credit_debit_indicator(transaction: dict[str, Any]) -> str:
     raw = first_text(transaction, "creditDebitIndicator", "transactionType", "type").upper()
     credit = amount_decimal(transaction.get("creditAmount") or transaction.get("credit") or transaction.get("crAmount"))
     debit = amount_decimal(transaction.get("debitAmount") or transaction.get("debit") or transaction.get("drAmount"))
-    if raw in {"CRDT", "CREDIT", "IN", "MONEYIN"} or credit > 0:
+    txn_type = first_text(transaction, "txnType", "type")
+    if raw in {"CRDT", "CREDIT", "IN", "MONEYIN"} or txn_type == "+" or credit > 0:
         return "CRDT"
-    if raw in {"DBIT", "DEBIT", "OUT", "MONEYOUT"} or debit > 0:
+    if raw in {"DBIT", "DEBIT", "OUT", "MONEYOUT"} or txn_type == "-" or debit > 0:
         return "DBIT"
     amount = amount_decimal(transaction.get("amount"))
     return "DBIT" if amount < 0 else "CRDT"
@@ -900,8 +915,8 @@ def normalize_transaction_info(transaction: dict[str, Any], account_no: str = ""
     currency = first_text(transaction, "currency", "ccy", "ccyCd", default="VND")
     ref = first_text(transaction, "reference", "refNo", "traceCode", default=txn_id)
     xref = first_text(transaction, "xref", "docId", "transactionId", "tracingType", default=ref)
-    booking_raw = first_text(transaction, "bookingDate", "transactionDate", "postingDate", "dueDate")
-    value_raw = first_text(transaction, "valueDate", "postingDate", "transactionDate", "dueDate", default=booking_raw)
+    booking_raw = first_text(transaction, "bookingDate", "transactionDate", "postingDate", "txnDate", "dueDate")
+    value_raw = first_text(transaction, "valueDate", "postingDate", "transactionDate", "txnDate", "dueDate", default=booking_raw)
     other_account = first_text(
         transaction,
         "ofsAcctNo",
@@ -921,7 +936,7 @@ def normalize_transaction_info(transaction: dict[str, Any], account_no: str = ""
         ),
         "reference": ref,
         "xref": xref,
-        "description": first_text(transaction, "description", "addDescription", "content"),
+        "description": first_text(transaction, "description", "addDescription", "content", "txnRemark", "remark"),
         "category": transaction_category(transaction, indicator),
         "bookingDate": history_date(booking_raw),
         "valueDate": history_date(value_raw),
@@ -932,6 +947,7 @@ def normalize_transaction_info(transaction: dict[str, Any], account_no: str = ""
             transaction.get("runningBalance")
             or transaction.get("availableBalance")
             or transaction.get("balance")
+            or transaction.get("runbal")
             or transaction.get("currentBalance")
         ),
         "ofsAcctNo": other_account,
@@ -941,13 +957,35 @@ def normalize_transaction_info(transaction: dict[str, Any], account_no: str = ""
     }
 
 
+def extract_transaction_list(history_json: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: list[Any] = [history_json]
+    for wrapper_key in ("data", "payload", "body", "result"):
+        wrapped = history_json.get(wrapper_key)
+        if isinstance(wrapped, dict):
+            candidates.append(wrapped)
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        for list_key in (
+            "transactionHistoryList",
+            "transactionInfos",
+            "txnList",
+            "transactions",
+            "transactionList",
+            "items",
+            "list",
+        ):
+            transactions = candidate.get(list_key)
+            if isinstance(transactions, list):
+                return [item for item in transactions if isinstance(item, dict)]
+    return []
+
+
 def format_transaction_history(history: Any, limit: int, account_no: str = "") -> dict[str, Any]:
     history_json = to_jsonable(history)
     if not isinstance(history_json, dict):
         return {"totalRows": "0", "maxAcentrysmo": "", "transactionInfos": []}
-    transactions = history_json.get("transactionHistoryList")
-    if not isinstance(transactions, list):
-        transactions = []
+    transactions = extract_transaction_list(history_json)
     sorted_transactions = sorted(
         [item for item in transactions if isinstance(item, dict)],
         key=transaction_timestamp,
@@ -961,6 +999,34 @@ def format_transaction_history(history: Any, limit: int, account_no: str = "") -
         "maxAcentrysmo": str(history_json.get("maxAcentrysmo") or (max(numeric_ids) if numeric_ids else "")),
         "transactionInfos": transaction_infos,
     }
+
+
+def get_transaction_account_history_raw(
+    mb: mbbank.MBBank,
+    *,
+    account_no: str,
+    from_date: dt.datetime,
+    to_date: dt.datetime,
+) -> dict[str, Any]:
+    json_data = {
+        "accountNo": account_no or getattr(mb, "_userid", ""),
+        "fromDate": from_date.strftime("%d/%m/%Y"),
+        "toDate": to_date.strftime("%d/%m/%Y"),
+    }
+    try:
+        req = getattr(mb, "_req")
+        return to_jsonable(req(MBBANK_TRANSACTION_HISTORY_URL, json=json_data))
+    except (MBBankAPIError, MBBankError):
+        raise
+    except Exception:
+        # Fallback to the public method for future library changes, but keep raw _req first to avoid strict modal issues.
+        return to_jsonable(
+            mb.getTransactionAccountHistory(
+                accountNo=account_no or None,
+                from_date=from_date,
+                to_date=to_date,
+            )
+        )
 
 
 def history_cache_key(token: str, *, account_no: str, limit: int, days: int) -> str:
@@ -1942,12 +2008,14 @@ class TransactionPoller:
             raise ValueError("Poller client chua san sang.")
         to_date = dt.datetime.now()
         from_date = to_date - dt.timedelta(days=self.days)
-        history = self.client.getTransactionAccountHistory(
-            accountNo=self.account_no or None,
+        history = get_transaction_account_history_raw(
+            self.client,
+            account_no=self.account_no,
             from_date=from_date,
             to_date=to_date,
         )
-        return to_jsonable(history).get("transactionHistoryList", [])
+        history_json = to_jsonable(history)
+        return extract_transaction_list(history_json) if isinstance(history_json, dict) else []
 
     def queue_webhook(self, event: dict[str, Any]) -> None:
         if not self.webhook_url:
@@ -2052,7 +2120,12 @@ def real_action(action: str, body: dict[str, Any]) -> Any:
         to_date = dt.datetime.now()
         from_date = to_date - dt.timedelta(days=days)
         account_no = account_number_from_body(body)
-        history = mb.getTransactionAccountHistory(accountNo=account_no or None, from_date=from_date, to_date=to_date)
+        history = get_transaction_account_history_raw(
+            mb,
+            account_no=account_no,
+            from_date=from_date,
+            to_date=to_date,
+        )
         return format_transaction_history(history, limit, account_no)
     if action == "card_list":
         return mb.getCardList()
