@@ -512,8 +512,8 @@ function selectSavedSession(item) {
       session: item,
       endpoints: {
         balance: "/api/balance?token=<token>",
-        history_5: "/historyapimbb/<token>",
-        history_5_api: "/api/transaction-history?limit=5&token=<token>",
+        history_20: "/historyapimbb/<token>",
+        history_20_api: "/api/transaction-history?limit=20&token=<token>",
       },
     },
   });
@@ -741,9 +741,9 @@ function buildApiDocs() {
           data: { selectedAccount: { account_no: "0123456789", balance: "12500000", currency: "VND" } },
         },
       },
-      transaction_history_5: {
+      transaction_history_20: {
         method: "GET",
-        title: "Lịch sử 5 giao dịch gần nhất",
+        title: "Lịch sử 20 giao dịch gần nhất",
         url: historyDirectUrl,
         display: `GET ${historyDirectUrl}`,
         refresh_url: historyRefreshUrl,
@@ -754,9 +754,9 @@ function buildApiDocs() {
         note: "Endpoint này trả thẳng JSON lịch sử theo format transactionInfos, không bọc ok/data. Mặc định JSON xuống dòng dễ đọc; thêm ?compact=1 nếu muốn một dòng.",
         sample_response: historySample,
       },
-      transaction_history_5_api: {
+      transaction_history_20_api: {
         method: "GET",
-        url: withToken("/api/transaction-history?limit=5"),
+        url: withToken("/api/transaction-history?limit=20"),
         token_required: true,
         note: "Endpoint API chuẩn vẫn bọc response trong ok/data/meta, nhưng data có cùng format với transactionInfos.",
         sample_response: {

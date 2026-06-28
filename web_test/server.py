@@ -1370,8 +1370,8 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
         "usage": {
             "header": "X-MBBank-Token: <token>",
             "query": "/api/balance?token=<token>",
-            "history_5": "/historyapimbb/<token>",
-            "history_5_api": "/api/transaction-history?limit=5&token=<token>",
+            "history_20": "/historyapimbb/<token>",
+            "history_20_api": "/api/transaction-history?limit=20&token=<token>",
             "body": {"token": "<token>"},
         },
         "endpoints": READ_ONLY_ENDPOINTS,
@@ -1572,7 +1572,7 @@ def mock_userinfo(body: dict[str, Any]) -> dict[str, Any]:
 
 def mock_transaction_history(body: dict[str, Any]) -> dict[str, Any]:
     account_no = account_number_from_body(body) or str(body.get("username") or "0123456789").strip()
-    limit = read_int(body, "limit", default=5, minimum=1, maximum=50)
+    limit = read_int(body, "limit", default=20, minimum=1, maximum=50)
     today = dt.datetime.now()
     transactions = []
     for index in range(limit):
@@ -1823,7 +1823,7 @@ def mock_action(action: str, body: dict[str, Any]) -> dict[str, Any]:
         "userinfo": lambda: mock_userinfo(body),
         "transaction_history": lambda: format_transaction_history(
             mock_transaction_history(body),
-            read_int(body, "limit", default=5, minimum=1, maximum=50),
+            read_int(body, "limit", default=20, minimum=1, maximum=50),
             account_number_from_body(body),
         ),
         "card_list": mock_card_list,
@@ -2116,7 +2116,7 @@ def real_action(action: str, body: dict[str, Any]) -> Any:
         return mb.userinfo()
     if action == "transaction_history":
         days = read_int(body, "days", default=30, minimum=1, maximum=90)
-        limit = read_int(body, "limit", default=5, minimum=1, maximum=50)
+        limit = read_int(body, "limit", default=20, minimum=1, maximum=50)
         to_date = dt.datetime.now()
         from_date = to_date - dt.timedelta(days=days)
         account_no = account_number_from_body(body)
@@ -2532,12 +2532,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise ValueError("Thieu token trong duong dan /historyapimbb/<token>.")
         body = request_body_from_query(parsed)
         body["token"] = token
-        body.setdefault("limit", "5")
+        body.setdefault("limit", "20")
         body, token_info = apply_token_session(parsed, body, self.headers)
         if token_info is None:
             raise ValueError("Token khong hop le hoac khong tim thay phien MB da luu.")
         mode = str(body.get("mode") or "real").lower()
-        limit = read_int(body, "limit", default=5, minimum=1, maximum=50)
+        limit = read_int(body, "limit", default=20, minimum=1, maximum=50)
         days = read_int(body, "days", default=30, minimum=1, maximum=90)
         account_no = account_number_from_body(body)
         cache_seconds = read_int(
