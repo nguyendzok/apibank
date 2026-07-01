@@ -2,7 +2,7 @@
 aiohttp==3.14.1
 cryptography==49.0.0
 mb-capcha-ocr==0.1.6
-Pillow==12.2.0
+Pillow==12.3.0
 pydantic==2.13.4
 qrcode[pil]==8.2
 pymongo==4.17.0
