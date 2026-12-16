@@ -1,8 +1,22 @@
 import datetime
+import threading
 import typing
 
 from mbbank.capcha_ocr import CapchaOCR, CapchaProcessing
 from mbbank.encryption_backend import EncryptionBackend, NativeBackend
+
+_DEFAULT_OCR: CapchaOCR | None = None
+_DEFAULT_OCR_LOCK = threading.Lock()
+
+
+def _default_ocr() -> CapchaOCR:
+    """Share one lazy OCR model across clients in a warm Python process."""
+    global _DEFAULT_OCR
+    if _DEFAULT_OCR is None:
+        with _DEFAULT_OCR_LOCK:
+            if _DEFAULT_OCR is None:
+                _DEFAULT_OCR = CapchaOCR()
+    return _DEFAULT_OCR
 
 
 class MBBankBase:
@@ -48,11 +62,9 @@ class MBBankBase:
     ):
         self._userid = username
         self._password = password
-        self.ocr_class: CapchaProcessing = CapchaOCR()
-        if ocr_class is not None:
-            if not isinstance(ocr_class, CapchaProcessing):
-                raise ValueError("ocr_class must be instance of CapchaProcessing")
-            self.ocr_class = ocr_class
+        if ocr_class is not None and not isinstance(ocr_class, CapchaProcessing):
+            raise ValueError("ocr_class must be instance of CapchaProcessing")
+        self.ocr_class: CapchaProcessing = ocr_class if ocr_class is not None else _default_ocr()
         self.encryption_backend = NativeBackend()
         if encryption_backend is not None:
             if not isinstance(encryption_backend, EncryptionBackend):

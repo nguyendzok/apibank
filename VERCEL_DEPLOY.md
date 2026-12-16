@@ -11,6 +11,14 @@ Bản này phù hợp với Vercel vì chỉ chạy request/response:
 
 Không chạy poller nền 5 giây trên Vercel.
 
+Để hạn chế CPU khi đọc lịch sử giao dịch:
+
+- OCR model chỉ được nạp khi cần giải captcha và được dùng lại trong warm instance.
+- Client phiên MB được giữ tạm tối đa 15 phút trong RAM của từng instance; Vercel cold start vẫn cần đăng nhập lại.
+- `/historyapimbb/<token>` và `/api/transaction-history` dùng chung cache MongoDB, mặc định 15 giây.
+- Có thể đặt `MBBANK_HISTORY_CACHE_SECONDS` từ `0` đến `300`. TTL cao hơn giảm request/CPU nhưng dữ liệu giao dịch có thể trễ tương ứng.
+- Trên Vercel, số lần thử captcha bị giới hạn tối đa 3; request lỗi liên tiếp không được retry vô hạn.
+
 ## Chuẩn bị GitHub
 
 ```bash
@@ -51,6 +59,7 @@ Tùy chọn:
 ```text
 MBBANK_WEB_API_KEY=api-key-rieng-de-khoa-server
 TELEGRAM_BOT_USERNAME=username_bot_neu_muon_khai_bao_san
+MBBANK_HISTORY_CACHE_SECONDS=15
 ```
 
 Nếu đặt `MBBANK_WEB_API_KEY`, frontend và curl phải gửi header:

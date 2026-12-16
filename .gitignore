@@ -184,3 +184,5 @@ docs/**/*.css
 
 # Testing
 tests/
+!tests/
+!tests/test_serverless_cpu_guards.py

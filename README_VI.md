@@ -20,8 +20,11 @@ Repo này là bản web/API tiếng Việt để deploy lên GitHub/Vercel và g
 - Không còn webhook poller chạy nền 5 giây.
 - Không còn giao diện test API.
 - `/api/test`, `/api/auth/telegram/qr/*`, `/api/transfer` và `/api/webhook-poller/*` trả lỗi `EndpointDisabled`.
+- OCR captcha chỉ nạp model khi cần; client MB được giữ tạm trong bộ nhớ warm instance để giảm đăng nhập/giải captcha lặp lại.
+- Lịch sử giao dịch cache MongoDB và dùng chung giữa `/historyapimbb/<token>` với `/api/transaction-history`.
 
 Vercel là serverless nên không phù hợp để chạy poller nền liên tục. Nếu cần webhook thật theo thời gian, cần worker/VPS riêng.
+Cache client chỉ có tác dụng khi Vercel tái sử dụng warm instance; instance cold start vẫn phải đăng nhập lại. Cache lịch sử mặc định 15 giây, có thể đổi qua `MBBANK_HISTORY_CACHE_SECONDS` (0–300 giây). Tăng TTL giảm số lần gọi MB/CPU nhưng làm chậm thời điểm thấy giao dịch mới.
 
 ## Chạy local
 

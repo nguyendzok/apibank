@@ -187,6 +187,8 @@ class MBBankAsync(MBBankBase):
             headers = {}
         if json is None:
             json = {}
+        auth_retries = 0
+        empty_result_retries = 0
         while True:
             if self.sessionId is None:
                 await self._authenticate()
@@ -218,12 +220,21 @@ class MBBankAsync(MBBankBase):
                     raise CryptoVerifyError(await r.text(), r.content_type)
                 data_out = await r.json()
             if data_out["result"] is None:
+                if empty_result_retries >= 1 or url.endswith("/accountms/getBalance"):
+                    raise MBBankAPIError({
+                        "responseCode": "EMPTY_RESULT",
+                        "message": "MB returned an empty result repeatedly; stopping to avoid an infinite retry loop.",
+                    })
+                empty_result_retries += 1
                 await self.getBalance()
             # Some endpoints return {"result": {"ok": true}}, others return {"result": {"result": true}}
             elif data_out["result"].get("ok", False) or data_out["result"].get("result", False):
                 data_out.pop("result", None)
                 break
             elif data_out["result"]["responseCode"] == "GW200":
+                if auth_retries >= 1:
+                    raise MBBankAPIError(data_out["result"])
+                auth_retries += 1
                 await self._authenticate()
             else:
                 raise MBBankAPIError(data_out["result"])

@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
-from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import io
@@ -19,6 +18,8 @@ import threading
 import time
 import traceback
 import uuid
+from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,8 +55,9 @@ def load_env_file() -> None:
 
 load_env_file()
 
-import mbbank
 import qrcode
+
+import mbbank
 from mbbank.errors import (
     BankNotFoundError,
     CapchaError,
@@ -65,7 +67,6 @@ from mbbank.errors import (
 )
 from mbbank.modals import AuthListItem
 
-
 TRANSFER_SESSIONS: dict[str, dict[str, Any]] = {}
 TRANSFER_SESSION_TTL_SECONDS = 15 * 60
 WEBHOOK_POLLERS: dict[str, "TransactionPoller"] = {}
@@ -74,6 +75,10 @@ MONGO_CLIENT: MongoClient | None = None
 MONGO_INDEXES_READY = False
 MONGO_LOCK = threading.RLock()
 TELEGRAM_BOT_IDENTITY_CACHE: dict[str, Any] = {"token": "", "username": "", "error": "", "checked_at": 0.0}
+REAL_CLIENT_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+REAL_CLIENT_CACHE_LOCK = threading.RLock()
+REAL_CLIENT_CACHE_TTL_SECONDS = 15 * 60
+REAL_CLIENT_CACHE_MAX_ENTRIES = 16
 
 API_ROUTE_ACTIONS = {
     "/api/accounts": "accounts",
@@ -1330,7 +1335,8 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
     validation: dict[str, Any] | None = None
     if mode == "real":
         mb = make_client(session)
-        balance = mb.getBalance()
+        with mb._gateway_request_lock:
+            balance = mb.getBalance()
         balance_json = to_jsonable(balance)
         accounts = accounts_from_balance(balance_json)
         selected_account = find_account(accounts, account_no)
@@ -1471,14 +1477,46 @@ def read_float(body: dict[str, Any], key: str, default: float, minimum: float, m
 def make_client(body: dict[str, Any]) -> mbbank.MBBank:
     username = require_text(body, "username", "ten dang nhap")
     password = require_text(body, "password", "mat khau")
-    retry_times = read_int(body, "retry_times", default=6, minimum=1, maximum=30)
+    # Captcha retries are expensive on serverless CPUs. Keep the Vercel cap low
+    # even if a request asks for dozens of attempts.
+    retry_limit = 3 if os.environ.get("VERCEL") else 30
+    retry_default = 3 if os.environ.get("VERCEL") else 6
+    retry_times = read_int(body, "retry_times", default=retry_default, minimum=1, maximum=retry_limit)
     timeout = read_float(body, "timeout", default=25.0, minimum=5.0, maximum=120.0)
-    return mbbank.MBBank(
-        username=username,
-        password=password,
-        retry_times=retry_times,
-        timeout=timeout,
-    )
+    # Reuse the MB session for warm Vercel invocations instead of solving a
+    # captcha (ONNX inference) on every API request. The key is a one-way hash,
+    # the cache is process-local, bounded, and short-lived.
+    cache_key = hash_text(f"{username}\0{password}\0{retry_times}\0{timeout}")
+    now = time.monotonic()
+    with REAL_CLIENT_CACHE_LOCK:
+        expired = [
+            key
+            for key, entry in REAL_CLIENT_CACHE.items()
+            if float(entry.get("expires_at", 0)) <= now
+        ]
+        for key in expired:
+            REAL_CLIENT_CACHE.pop(key, None)
+
+        entry = REAL_CLIENT_CACHE.get(cache_key)
+        if entry is not None:
+            entry["expires_at"] = now + REAL_CLIENT_CACHE_TTL_SECONDS
+            REAL_CLIENT_CACHE.move_to_end(cache_key)
+            return entry["client"]
+
+        client = mbbank.MBBank(
+            username=username,
+            password=password,
+            retry_times=retry_times,
+            timeout=timeout,
+        )
+        client._gateway_request_lock = threading.RLock()
+        REAL_CLIENT_CACHE[cache_key] = {
+            "client": client,
+            "expires_at": now + REAL_CLIENT_CACHE_TTL_SECONDS,
+        }
+        while len(REAL_CLIENT_CACHE) > REAL_CLIENT_CACHE_MAX_ENTRIES:
+            REAL_CLIENT_CACHE.popitem(last=False)
+        return client
 
 
 def make_transfer_context(
@@ -2105,6 +2143,11 @@ def poller_status(body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 def real_action(action: str, body: dict[str, Any]) -> Any:
     mb = make_client(body)
+    with mb._gateway_request_lock:
+        return _real_action_with_client(mb, action, body)
+
+
+def _real_action_with_client(mb: mbbank.MBBank, action: str, body: dict[str, Any]) -> Any:
     if action == "accounts":
         balance = mb.getBalance()
         accounts = accounts_from_balance(balance)
@@ -2501,17 +2544,83 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
 
     def handle_read_action(self, parsed: Any, body: dict[str, Any]) -> None:
+        cache_token = token_from_request(parsed, body, self.headers)
         body, token_info = apply_token_session(parsed, body, self.headers)
         mode = str(body.get("mode") or ("real" if token_info else "mock")).lower()
         if mode not in {"mock", "real"}:
             raise ValueError("mode chi nhan 'mock' hoac 'real'.")
         action = API_ROUTE_ACTIONS.get(parsed.path) or require_text(body, "action", "action")
+        history_cache: dict[str, Any] | None = None
+        history_cache_seconds = configured_history_cache_seconds()
+        history_limit = read_int(body, "limit", default=20, minimum=1, maximum=50)
+        history_days = read_int(body, "days", default=30, minimum=1, maximum=90)
+        history_account = account_number_from_body(body)
+        if (
+            action == "transaction_history"
+            and mode == "real"
+            and cache_token
+            and history_cache_seconds > 0
+            and not cache_bypass_requested(body)
+        ):
+            history_cache = read_history_cache(
+                cache_token,
+                account_no=history_account,
+                limit=history_limit,
+                days=history_days,
+            )
+            if history_cache is not None:
+                meta: dict[str, Any] = {
+                    "endpoint": parsed.path,
+                    "token_used": token_info is not None,
+                    "cache": "hit",
+                    "available_endpoints": READ_ONLY_ENDPOINTS,
+                }
+                if token_info:
+                    meta["session"] = token_info
+                self.send_json(
+                    HTTPStatus.OK,
+                    response_payload(ok=True, action=action, mode=mode, data=history_cache, meta=meta),
+                    extra_headers={
+                        "X-MBBank-Cache": "HIT",
+                        "X-MBBank-Cache-Seconds": str(history_cache_seconds),
+                    },
+                )
+                return
+
         data = mock_action(action, body) if mode == "mock" else real_action(action, body)
+        if (
+            action == "transaction_history"
+            and mode == "real"
+            and cache_token
+            and history_cache_seconds > 0
+        ):
+            write_history_cache(
+                cache_token,
+                account_no=history_account,
+                limit=history_limit,
+                days=history_days,
+                data=data,
+                cache_seconds=history_cache_seconds,
+            )
         meta: dict[str, Any] = {
             "endpoint": parsed.path,
             "token_used": token_info is not None,
             "available_endpoints": READ_ONLY_ENDPOINTS,
         }
+        extra_headers: dict[str, str] = {}
+        if action == "transaction_history" and mode == "real" and cache_token:
+            cache_state = (
+                "bypass"
+                if cache_bypass_requested(body)
+                else "miss"
+                if history_cache_seconds > 0
+                else "disabled"
+            )
+            meta["cache"] = cache_state
+            extra_headers = {
+                "X-MBBank-Cache": cache_state.upper(),
+                "X-MBBank-Cache-Seconds": str(history_cache_seconds),
+            }
         if token_info:
             meta["session"] = token_info
         self.send_json(
@@ -2523,6 +2632,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 data=data,
                 meta=meta,
             ),
+            extra_headers=extra_headers,
         )
 
     def handle_direct_history(self, parsed: Any) -> None:

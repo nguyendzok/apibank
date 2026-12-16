@@ -13,6 +13,7 @@ from mbbank.errors import (
     CapchaError,
     CryptoVerifyError,
     MBBankAPIError,
+    MBBankError,
 )
 from mbbank.modals import (
     AccountByPhoneResponseModal,
@@ -90,6 +91,8 @@ class MBBank(MBBankBase):
             headers = {}
         if json is None:
             json = {}
+        auth_retries = 0
+        empty_result_retries = 0
         while True:
             if self.sessionId is None:
                 self._authenticate()
@@ -118,12 +121,18 @@ class MBBank(MBBankBase):
                     raise CryptoVerifyError(r.text, r.headers.get("Content-Type", ""))
                 data_out = r.json()
             if data_out["result"] is None:
+                if empty_result_retries >= 1 or url.endswith("/accountms/getBalance"):
+                    raise MBBankError("MB tra ve ket qua rong lap lai; dung request de tranh lap vo han.")
+                empty_result_retries += 1
                 self.getBalance()
             # Some endpoints return {"result": {"ok": true}}, others return {"result": {"result": true}}
             elif data_out["result"].get("ok", False) or data_out["result"].get("result", False):
                 data_out.pop("result", None)
                 break
             elif data_out["result"]["responseCode"] == "GW200":
+                if auth_retries >= 1:
+                    raise MBBankAPIError(data_out["result"])
+                auth_retries += 1
                 self._authenticate()
             else:
                 raise MBBankAPIError(data_out["result"])

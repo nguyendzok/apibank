@@ -1,8 +1,8 @@
 import asyncio
 import io
+import threading
 from typing import Optional
 
-from mb_capcha_ocr import OcrModel
 from PIL import Image
 
 
@@ -56,8 +56,24 @@ class CapchaOCR(CapchaProcessing):
 
     def __init__(self, model_path: Optional[str] = None):
         super().__init__()
-        # loading model will take about 1-3 seconds
-        self.model = OcrModel(model_path)
+        # Keep module import/client creation cheap on serverless platforms.
+        # ONNX is only needed when an actual captcha must be decoded.
+        self.model_path = model_path
+        self._model = None
+        self._model_lock = threading.Lock()
+        # The default OCR object is shared by warm workers. Serialize calls so
+        # concurrent requests do not start overlapping CPU-heavy inferences.
+        self._predict_lock = threading.Lock()
+
+    @property
+    def model(self):
+        if self._model is None:
+            with self._model_lock:
+                if self._model is None:
+                    from mb_capcha_ocr import OcrModel
+
+                    self._model = OcrModel(self.model_path)
+        return self._model
 
     def process_image(self, img: bytes) -> str:
         """
@@ -70,7 +86,8 @@ class CapchaOCR(CapchaProcessing):
             success (str): text from image
         """
         image = Image.open(io.BytesIO(img))
-        return self.model.predict(image)
+        with self._predict_lock:
+            return self.model.predict(image)
 
     async def process_image_async(self, img: bytes) -> str:
         """
