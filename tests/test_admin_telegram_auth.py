@@ -160,6 +160,80 @@ class AdminTelegramAuthTests(unittest.TestCase):
             decoded = server.decode_session_token(admin_mb_token)
             self.assertEqual(decoded["owner_telegram_id"], "6367528163")
 
+    def test_vercel_blob_storage_issues_28_char_token_and_supports_revoke_and_cache(self):
+        fake_store: dict[str, bytes] = {}
+
+        class FakeBlobSync:
+            @staticmethod
+            def put_blob(pathname, body, **kwargs):
+                assert kwargs.get("access") == "private"
+                fake_store[pathname] = bytes(body)
+                return SimpleNamespace(pathname=pathname)
+
+            @staticmethod
+            def get_blob(pathname, **kwargs):
+                assert kwargs.get("access") == "private"
+                if pathname not in fake_store:
+                    raise server.BlobNotFoundError("not found")
+                return SimpleNamespace(body=fake_store[pathname])
+
+            @staticmethod
+            def delete_blob(pathname):
+                fake_store.pop(pathname, None)
+
+        env = {**self._base_env(), "BLOB_READ_WRITE_TOKEN": "vercel_blob_rw_test_token"}
+        admin_user = {"telegramId": "6367528163", "username": "admin_mb", "verified": True}
+        session_payload = {
+            "v": server.TOKEN_VERSION,
+            "owner_telegram_id": "6367528163",
+            "mode": "real",
+            "bank": "MB",
+            "username": "mbuser",
+            "password": "mbpassword",
+            "account_no": "0123456789",
+            "account_name": "ADMIN TEST",
+            "account": {"account_no": "0123456789", "account_name": "ADMIN TEST"},
+            "timeout": 25.0,
+            "retry_times": 3,
+            "created_at": time.time(),
+            "expires_at": time.time() + 3600,
+        }
+
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch.object(server, "vercel_blob_sync", FakeBlobSync),
+        ):
+            self.assertTrue(server.blob_storage_enabled())
+            self.assertEqual(server.session_storage_backend(), "vercel_blob")
+            encrypted = server.token_cipher().encrypt(json.dumps(session_payload).encode("utf-8")).decode("ascii")
+            saved = server.save_mbbank_session(encrypted, session_payload, admin_user)
+            short_token = saved["token"]
+            self.assertEqual(len(short_token), server.PUBLIC_TOKEN_LENGTH)
+
+            decoded = server.decode_session_token(short_token)
+            self.assertEqual(decoded["account_no"], "0123456789")
+            self.assertEqual(decoded["owner_telegram_id"], "6367528163")
+
+            listed = server.list_mbbank_sessions(admin_user, include_token=True)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["token"], short_token)
+
+            server.write_history_cache(
+                short_token,
+                account_no="0123456789",
+                limit=20,
+                days=30,
+                data={"transactionInfos": [{"id": "1"}]},
+                cache_seconds=15,
+            )
+            cached = server.read_history_cache(short_token, account_no="0123456789", limit=20, days=30)
+            self.assertEqual(cached, {"transactionInfos": [{"id": "1"}]})
+
+            server.revoke_mbbank_session(admin_user, saved["session_id"])
+            self.assertEqual(server.list_mbbank_sessions(admin_user), [])
+            with self.assertRaises(ValueError):
+                server.decode_session_token(short_token)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ dependencies = [
     "dnspython==2.8.0",
     "qrcode[pil]==8.2",
     "curl-cffi==0.17.1",
+    "vercel-blob==0.6.5",
 ]
 
 [project.optional-dependencies]

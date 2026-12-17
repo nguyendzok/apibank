@@ -349,9 +349,13 @@ function updateKpis() {
     kpiSessionCount.textContent = String(sessionsCache.length);
   }
   if (kpiStorageMode) {
-    kpiStorageMode.textContent = healthInfo.mongo_enabled
-      ? `MongoDB · ${healthInfo.mongo_db || "mbbank_gateway"}`
-      : "Chế độ Stateless (chưa gắn MONGO_URI)";
+    if (healthInfo.mongo_enabled) {
+      kpiStorageMode.textContent = `MongoDB · ${healthInfo.mongo_db || "mbbank_gateway"}`;
+    } else if (healthInfo.blob_enabled) {
+      kpiStorageMode.textContent = "Vercel Blob Private · Token 28 ký tự";
+    } else {
+      kpiStorageMode.textContent = "Chế độ Stateless";
+    }
   }
   if (kpiCacheTtl) {
     const ttl = Number(healthInfo.history_cache_seconds ?? 15);
@@ -611,7 +615,7 @@ function refreshSessions() {
   sessionTableBody.innerHTML = "";
 
   if (!sessionsCache.length) {
-    sessionButtons.innerHTML = '<div class="empty-inline">Chưa có phiên nào được lưu trên MongoDB.</div>';
+    sessionButtons.innerHTML = '<div class="empty-inline">Chưa có phiên nào được lưu.</div>';
     sessionTableBody.innerHTML = '<tr><td colspan="5" class="empty-cell">Chưa có phiên MBBank nào trong hệ thống.</td></tr>';
     updateKpis();
     return;

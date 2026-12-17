@@ -44,6 +44,13 @@ except Exception:
     _CFFI_TIMEOUT_EXC = ()
     _CFFI_REQUEST_EXC = ()
 
+try:
+    from vercel.blob import sync as vercel_blob_sync
+    from vercel.blob.errors import BlobNotFoundError
+except Exception:
+    vercel_blob_sync = None
+    BlobNotFoundError = Exception
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 WEB_DIR = Path(__file__).resolve().parent
 
@@ -337,6 +344,83 @@ def probe_mbbank_connectivity(proxy: str = "", timeout: float = 10.0) -> dict[st
 
 def mongo_enabled() -> bool:
     return bool(configured_mongo_uri())
+
+
+def configured_blob_token() -> str:
+    return os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
+
+
+def blob_storage_enabled() -> bool:
+    return bool(not mongo_enabled() and vercel_blob_sync is not None and configured_blob_token())
+
+
+def session_storage_enabled() -> bool:
+    return mongo_enabled() or blob_storage_enabled()
+
+
+def session_storage_backend() -> str:
+    if mongo_enabled():
+        return "mongodb"
+    if blob_storage_enabled():
+        return "vercel_blob"
+    return "stateless"
+
+
+def _blob_token_path(token_hash: str) -> str:
+    return f"mbbank/tokens/{token_hash}.json"
+
+
+def _blob_sessions_catalog_path() -> str:
+    return f"mbbank/sessions/admin_{ADMIN_TELEGRAM_ID}.json"
+
+
+def _blob_cache_path(cache_key: str) -> str:
+    return f"mbbank/cache/{cache_key}.json"
+
+
+def _blob_read_json(pathname: str) -> Any | None:
+    if not blob_storage_enabled():
+        return None
+    try:
+        res = vercel_blob_sync.get_blob(pathname, access="private")
+        return json.loads(res.body.decode("utf-8"))
+    except BlobNotFoundError:
+        return None
+    except Exception:
+        return None
+
+
+def _blob_write_json(pathname: str, payload: Any) -> None:
+    raw = json.dumps(to_jsonable(payload), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    vercel_blob_sync.put_blob(
+        pathname,
+        raw,
+        access="private",
+        content_type="application/json",
+        add_random_suffix=False,
+        allow_overwrite=True,
+    )
+
+
+def _blob_delete(pathname: str) -> None:
+    if not blob_storage_enabled():
+        return
+    try:
+        vercel_blob_sync.delete_blob(pathname)
+    except Exception:
+        pass
+
+
+def _blob_doc_is_active(doc: dict[str, Any], now_ts: float | None = None) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    if str(doc.get("telegramId") or "") != ADMIN_TELEGRAM_ID:
+        return False
+    if doc.get("revokedAt"):
+        return False
+    now_val = time.time() if now_ts is None else now_ts
+    exp = float(doc.get("expiresAtEpoch") or 0)
+    return exp > now_val
 
 
 def get_mongo_client() -> MongoClient:
@@ -1246,14 +1330,21 @@ def compact_response_requested(body: dict[str, Any]) -> bool:
 
 
 def read_history_cache(token: str, *, account_no: str, limit: int, days: int) -> dict[str, Any] | None:
-    if not mongo_enabled() or not token:
+    if not token or not session_storage_enabled():
+        return None
+    cache_key = history_cache_key(token, account_no=account_no, limit=limit, days=days)
+    if blob_storage_enabled():
+        doc = _blob_read_json(_blob_cache_path(cache_key))
+        if isinstance(doc, dict) and float(doc.get("expiresAtEpoch") or 0) > time.time():
+            data = doc.get("data")
+            return data if isinstance(data, dict) else None
         return None
     try:
         ensure_mongo_indexes()
         now = mongo_now()
         doc = get_mongo_db().mbbank_history_cache.find_one(
             {
-                "cacheKey": history_cache_key(token, account_no=account_no, limit=limit, days=days),
+                "cacheKey": cache_key,
                 "expiresAt": {"$gt": now},
             },
             {"_id": 0, "data": 1},
@@ -1273,14 +1364,32 @@ def write_history_cache(
     data: dict[str, Any],
     cache_seconds: int,
 ) -> None:
-    if not mongo_enabled() or not token or cache_seconds <= 0:
+    if not token or cache_seconds <= 0 or not session_storage_enabled():
+        return
+    cache_key = history_cache_key(token, account_no=account_no, limit=limit, days=days)
+    if blob_storage_enabled():
+        try:
+            _blob_write_json(
+                _blob_cache_path(cache_key),
+                {
+                    "cacheKey": cache_key,
+                    "tokenHash": hash_text(token),
+                    "accountNo": account_no,
+                    "limit": limit,
+                    "days": days,
+                    "data": to_jsonable(data),
+                    "expiresAtEpoch": time.time() + cache_seconds,
+                },
+            )
+        except Exception:
+            pass
         return
     try:
         ensure_mongo_indexes()
         now = mongo_now()
         expires_at = now + dt.timedelta(seconds=cache_seconds)
         get_mongo_db().mbbank_history_cache.update_one(
-            {"cacheKey": history_cache_key(token, account_no=account_no, limit=limit, days=days)},
+            {"cacheKey": cache_key},
             {
                 "$set": {
                     "tokenHash": hash_text(token),
@@ -1362,6 +1471,42 @@ def ensure_public_token_for_doc(db: Any, doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def save_mbbank_session(token: str, session: dict[str, Any], telegram_user: dict[str, Any]) -> dict[str, Any]:
+    if blob_storage_enabled():
+        now_ts = time.time()
+        expires_epoch = float(session.get("expires_at", now_ts + DEFAULT_TOKEN_TTL_DAYS * 86400))
+        public_token = new_public_token()
+        public_hash = hash_text(public_token)
+        session_id = f"MB-{uuid.uuid4().hex[:16].upper()}"
+        doc = {
+            "_id": session_id,
+            "telegramId": ADMIN_TELEGRAM_ID,
+            "telegramUser": sanitize_telegram_user(telegram_user),
+            "tokenHash": hash_text(token),
+            "encryptedToken": token,
+            "publicToken": public_token,
+            "publicTokenHash": public_hash,
+            "token": public_token,
+            "bank": session.get("bank"),
+            "mode": session.get("mode"),
+            "accountNo": session.get("account_no"),
+            "accountName": session.get("account_name"),
+            "account": session.get("account"),
+            "usernameMasked": mask_value(str(session.get("username") or "")),
+            "session": session_public_info(session),
+            "createdAt": epoch_to_iso(now_ts),
+            "expiresAt": epoch_to_iso(expires_epoch),
+            "expiresAtEpoch": expires_epoch,
+            "lastUsedAt": None,
+            "revokedAt": None,
+        }
+        _blob_write_json(_blob_token_path(public_hash), doc)
+        existing_catalog = _blob_read_json(_blob_sessions_catalog_path())
+        items = [item for item in (existing_catalog if isinstance(existing_catalog, list) else []) if _blob_doc_is_active(item, now_ts)]
+        items = [item for item in items if item.get("tokenHash") != doc["tokenHash"]]
+        items.insert(0, doc)
+        _blob_write_json(_blob_sessions_catalog_path(), items[:50])
+        return doc_public_session(doc, include_token=True)
+
     ensure_mongo_indexes()
     now = mongo_now()
     db = get_mongo_db()
@@ -1401,6 +1546,11 @@ def save_mbbank_session(token: str, session: dict[str, Any], telegram_user: dict
 
 
 def list_mbbank_sessions(telegram_user: dict[str, Any], include_token: bool = True) -> list[dict[str, Any]]:
+    if blob_storage_enabled():
+        raw_catalog = _blob_read_json(_blob_sessions_catalog_path())
+        now_ts = time.time()
+        active = [item for item in (raw_catalog if isinstance(raw_catalog, list) else []) if _blob_doc_is_active(item, now_ts)]
+        return [doc_public_session(item, include_token=include_token) for item in active]
     ensure_mongo_indexes()
     now = mongo_now()
     db = get_mongo_db()
@@ -1415,6 +1565,13 @@ def list_mbbank_sessions(telegram_user: dict[str, Any], include_token: bool = Tr
 
 
 def get_saved_mbbank_token(telegram_user: dict[str, Any], session_id: str) -> str:
+    if blob_storage_enabled():
+        raw_catalog = _blob_read_json(_blob_sessions_catalog_path())
+        now_ts = time.time()
+        for item in raw_catalog if isinstance(raw_catalog, list) else []:
+            if str(item.get("_id") or "") == session_id and _blob_doc_is_active(item, now_ts):
+                return str(item.get("publicToken") or item.get("token") or "")
+        raise ValueError("Khong tim thay session_id hoac session da het han.")
     ensure_mongo_indexes()
     db = get_mongo_db()
     doc = db.mbbank_sessions.find_one(
@@ -1433,7 +1590,12 @@ def get_saved_mbbank_token(telegram_user: dict[str, Any], session_id: str) -> st
 
 
 def lookup_mbbank_session_by_token(token: str) -> dict[str, Any] | None:
-    if not mongo_enabled() or not token:
+    if not token or not session_storage_enabled():
+        return None
+    if blob_storage_enabled():
+        doc = _blob_read_json(_blob_token_path(hash_text(token)))
+        if doc and _blob_doc_is_active(doc):
+            return doc
         return None
     try:
         ensure_mongo_indexes()
@@ -1484,6 +1646,25 @@ def mark_mbbank_session_used(token: str) -> None:
 
 
 def revoke_mbbank_session(telegram_user: dict[str, Any], session_id: str) -> dict[str, Any]:
+    if blob_storage_enabled():
+        raw_catalog = _blob_read_json(_blob_sessions_catalog_path())
+        items = raw_catalog if isinstance(raw_catalog, list) else []
+        target = None
+        remaining = []
+        for item in items:
+            if str(item.get("_id") or "") == session_id and str(item.get("telegramId") or "") == ADMIN_TELEGRAM_ID:
+                target = item
+            else:
+                remaining.append(item)
+        if target is None:
+            raise ValueError("Khong tim thay session_id de thu hoi.")
+        _blob_write_json(_blob_sessions_catalog_path(), remaining)
+        pub_hash = str(target.get("publicTokenHash") or "")
+        if not pub_hash and target.get("publicToken"):
+            pub_hash = hash_text(str(target.get("publicToken")))
+        if pub_hash:
+            _blob_delete(_blob_token_path(pub_hash))
+        return {"session_id": session_id, "revoked": True}
     ensure_mongo_indexes()
     db = get_mongo_db()
     result = db.mbbank_sessions.update_one(
@@ -1558,15 +1739,17 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
     raw = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     token = token_cipher().encrypt(raw).decode("ascii")
     saved_session = None
-    if telegram_user and mongo_enabled():
+    if telegram_user and session_storage_enabled():
         saved_session = save_mbbank_session(token, session, telegram_user)
     public_token = str((saved_session or {}).get("token") or token)
     return {
         "token": public_token,
         "token_type": "MBBANK_PUBLIC_TOKEN",
         "token_length": len(public_token),
+        "storage_backend": session_storage_backend(),
         "session": session_public_info(session),
-        "saved_to_mongo": saved_session is not None,
+        "saved_to_mongo": saved_session is not None and mongo_enabled(),
+        "saved_to_storage": saved_session is not None,
         "saved_session": saved_session,
         "validation": validation,
         "usage": {
@@ -2951,9 +3134,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "access_policy": "admin_only",
                         "free_access": False,
                         "auth_method": "telegram_api_only",
-                        "token_mode": "stateless",
+                        "token_mode": "short_28_char" if session_storage_enabled() else "stateless",
+                        "storage_backend": session_storage_backend(),
                         "secret_configured": secret_is_configured(),
                         "mongo_enabled": mongo_enabled(),
+                        "blob_enabled": blob_storage_enabled(),
                         "mongo_db": configured_mongo_db_name() if mongo_enabled() else None,
                         "vercel_region": os.environ.get("VERCEL_REGION") or "local",
                         "mbbank_http_client": "curl_cffi:chrome" if cffi_requests is not None else "requests",
@@ -3025,7 +3210,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             try:
                 body = request_body_from_query(parsed)
                 user = require_admin_telegram_user(parsed, body, self.headers)
-                sessions = list_mbbank_sessions(user, include_token=True) if mongo_enabled() else []
+                sessions = list_mbbank_sessions(user, include_token=True) if session_storage_enabled() else []
                 self.send_json(
                     HTTPStatus.OK,
                     response_payload(
@@ -3103,7 +3288,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/sessions":
                 user = require_admin_telegram_user(parsed, body, self.headers)
-                sessions = list_mbbank_sessions(user, include_token=True) if mongo_enabled() else []
+                sessions = list_mbbank_sessions(user, include_token=True) if session_storage_enabled() else []
                 self.send_json(
                     HTTPStatus.OK,
                     response_payload(
