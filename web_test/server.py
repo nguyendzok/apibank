@@ -125,9 +125,20 @@ DEFAULT_TOKEN_TTL_DAYS = 30
 DEFAULT_HISTORY_CACHE_SECONDS = 15
 TOKEN_LOG_RE = re.compile(r"([?&]token=)[^&\s]+")
 TELEGRAM_AUTH_MAX_AGE_SECONDS = 24 * 60 * 60
+TELEGRAM_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 TELEGRAM_LOGIN_CODE_TTL_SECONDS = 5 * 60
 PUBLIC_TOKEN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 PUBLIC_TOKEN_LENGTH = 28
+ADMIN_TELEGRAM_ID = "6367528163"
+STATELESS_ADMIN_SESSION_PREFIX = "tgadm."
+
+
+class ForbiddenError(PermissionError):
+    """Raised when a caller is authenticated or identified but lacks admin permission."""
+
+
+def is_admin_telegram_id(telegram_id: Any) -> bool:
+    return str(telegram_id or "").strip() == ADMIN_TELEGRAM_ID
 
 
 def now_iso() -> str:
@@ -192,9 +203,6 @@ def configured_token_secret() -> str:
     secret = os.environ.get("MBBANK_TOKEN_SECRET", "").strip()
     if secret:
         return secret
-    fallback = configured_api_key()
-    if fallback:
-        return fallback
     if os.environ.get("VERCEL"):
         raise ValueError("Thieu env MBBANK_TOKEN_SECRET tren Vercel. Hay tao secret dai va dat trong Project Settings.")
     return "local-dev-token-secret-change-me"
@@ -206,7 +214,7 @@ def token_cipher() -> Fernet:
 
 
 def secret_is_configured() -> bool:
-    return bool(os.environ.get("MBBANK_TOKEN_SECRET", "").strip() or configured_api_key())
+    return bool(os.environ.get("MBBANK_TOKEN_SECRET", "").strip())
 
 
 def configured_mongo_uri() -> str:
@@ -406,59 +414,157 @@ def safe_compare_text(left: str, right: str) -> bool:
 
 def normalize_telegram_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {
-        "id": str(payload.get("id") or payload.get("telegramId") or "").strip(),
+        "id": str(payload.get("id") or "").strip(),
         "username": str(payload.get("username") or "").strip().lstrip("@"),
-        "first_name": str(payload.get("first_name") or payload.get("firstName") or "").strip(),
-        "last_name": str(payload.get("last_name") or payload.get("lastName") or "").strip(),
-        "photo_url": str(payload.get("photo_url") or payload.get("photoUrl") or "").strip(),
-        "auth_date": str(payload.get("auth_date") or int(time.time())).strip(),
+        "first_name": str(payload.get("first_name") or ""),
+        "last_name": str(payload.get("last_name") or ""),
+        "photo_url": str(payload.get("photo_url") or "").strip(),
+        "auth_date": str(payload.get("auth_date") or "").strip(),
         "hash": str(payload.get("hash") or "").strip(),
     }
 
 
 def verify_telegram_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    if not isinstance(payload, dict):
+        raise PermissionError("Payload dang nhap Telegram API khong hop le.")
+    if (
+        payload.get("local_login") is True
+        or str(payload.get("login_method") or "").strip().lower() in {"manual", "local", "free", "mock", "qr", "api_key"}
+    ):
+        raise PermissionError("Chi chap nhan dang nhap bang Telegram API chinh thuc. Khong chap nhan phuong thuc khac.")
+
     normalized = normalize_telegram_payload(payload)
     if not normalized["id"]:
-        raise PermissionError("Thieu Telegram ID.")
-    if payload.get("local_login") is True or payload.get("login_method") == "manual":
-        return normalized, False
+        raise PermissionError("Thieu Telegram ID trong payload Telegram API.")
 
     bot_token = telegram_bot_token()
     if not bot_token:
-        return normalized, False
+        raise PermissionError("Chua cau hinh TELEGRAM_BOT_TOKEN de xac thuc Telegram API.")
     if not normalized["hash"]:
-        raise PermissionError("Thieu chu ky Telegram.")
+        raise PermissionError("Thieu chu ky Telegram API.")
+    if not normalized["auth_date"]:
+        raise PermissionError("Thieu auth_date trong payload Telegram API.")
 
-    auth_date = int(float(normalized.get("auth_date") or 0))
-    if not auth_date or int(time.time()) - auth_date > TELEGRAM_AUTH_MAX_AGE_SECONDS:
-        raise PermissionError("Phien Telegram da het han.")
+    try:
+        auth_date = int(normalized["auth_date"])
+    except ValueError as exc:
+        raise PermissionError("auth_date Telegram API khong hop le.") from exc
+    now_ts = int(time.time())
+    if auth_date <= 0 or now_ts - auth_date > TELEGRAM_AUTH_MAX_AGE_SECONDS or auth_date - now_ts > 300:
+        raise PermissionError("Phien dang nhap Telegram API da het han. Hay dang nhap lai.")
 
-    data_check_string = "\n".join(
-        f"{key}={value}"
-        for key, value in sorted(normalized.items())
-        if key != "hash" and value not in {"", None}
-    )
+    allowed_sign_keys = ("auth_date", "first_name", "id", "last_name", "photo_url", "username")
+    check_pairs = []
+    for key in sorted(allowed_sign_keys):
+        raw_val = payload.get(key)
+        if raw_val not in {"", None}:
+            check_pairs.append(f"{key}={raw_val}")
+    data_check_string = "\n".join(check_pairs)
     secret_key = hashlib.sha256(bot_token.encode("utf-8")).digest()
     expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected_hash, normalized["hash"]):
-        raise PermissionError("Chu ky Telegram khong hop le.")
+        raise PermissionError("Chu ky Telegram API khong hop le.")
+
+    if not is_admin_telegram_id(normalized["id"]):
+        raise ForbiddenError(
+            "Truy cap bi tu choi. He thong chi danh rieng cho Admin Telegram duoc uy quyen, khong ho tro free."
+        )
     return normalized, True
 
 
 def sanitize_telegram_user(user: dict[str, Any] | None) -> dict[str, Any] | None:
     if not user:
         return None
+    telegram_id = str(user.get("telegramId") or "")
     return {
-        "telegramId": str(user.get("telegramId") or ""),
+        "telegramId": telegram_id,
         "username": str(user.get("username") or ""),
         "firstName": str(user.get("firstName") or ""),
         "lastName": str(user.get("lastName") or ""),
         "photoUrl": str(user.get("photoUrl") or user.get("photo_url") or ""),
         "verified": bool(user.get("verified")),
+        "isAdmin": is_admin_telegram_id(telegram_id),
+        "authMethod": "telegram_api",
     }
 
 
+def encode_admin_telegram_session_token(user: dict[str, Any]) -> str:
+    now_ts = time.time()
+    payload = {
+        "v": TOKEN_VERSION,
+        "kind": "telegram_admin_session",
+        "telegramId": str(user.get("telegramId") or ""),
+        "username": str(user.get("username") or ""),
+        "firstName": str(user.get("firstName") or ""),
+        "lastName": str(user.get("lastName") or ""),
+        "photoUrl": str(user.get("photoUrl") or ""),
+        "verified": True,
+        "authMethod": "telegram_api",
+        "iat": now_ts,
+        "exp": now_ts + TELEGRAM_SESSION_TTL_SECONDS,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return STATELESS_ADMIN_SESSION_PREFIX + token_cipher().encrypt(raw).decode("ascii")
+
+
+def decode_admin_telegram_session_token(token: str) -> dict[str, Any] | None:
+    if not token or not token.startswith(STATELESS_ADMIN_SESSION_PREFIX):
+        return None
+    encrypted = token[len(STATELESS_ADMIN_SESSION_PREFIX) :]
+    try:
+        raw = token_cipher().decrypt(encrypted.encode("ascii"))
+        payload = json.loads(raw.decode("utf-8"))
+    except (InvalidToken, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("kind") != "telegram_admin_session" or payload.get("verified") is not True:
+        return None
+    if float(payload.get("exp") or 0) <= time.time():
+        return None
+    if not is_admin_telegram_id(payload.get("telegramId")):
+        return None
+    return payload
+
+
+def notify_admin_telegram_login(user: dict[str, Any]) -> None:
+    token = telegram_bot_token()
+    if not token:
+        return
+    display_name = " ".join(part for part in [user.get("firstName"), user.get("lastName")] if part).strip()
+    username = f"@{user.get('username')}" if user.get("username") else ""
+    identity = " · ".join(part for part in [display_name, username, f"ID {user.get('telegramId')}"] if part)
+    message = f"[MBBank Admin Gateway]\nXac thuc Telegram API thanh cong: {identity}\nThoi gian: {now_iso()}"
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": ADMIN_TELEGRAM_ID, "text": message},
+            timeout=3,
+        )
+    except Exception:
+        pass
+
+
 def save_telegram_session(normalized: dict[str, Any], verified: bool) -> dict[str, Any]:
+    if not verified:
+        raise PermissionError("Chi chap nhan phien da xac thuc qua Telegram API.")
+    if not is_admin_telegram_id(normalized.get("id")):
+        raise ForbiddenError("Truy cap bi tu choi. Chi tai khoan Admin Telegram moi duoc phep dang nhap.")
+
+    user_doc = {
+        "telegramId": normalized["id"],
+        "username": normalized["username"],
+        "firstName": normalized["first_name"],
+        "lastName": normalized["last_name"],
+        "photoUrl": normalized["photo_url"],
+        "verified": True,
+    }
+
+    if not mongo_enabled():
+        session_token = encode_admin_telegram_session_token(user_doc)
+        notify_admin_telegram_login(user_doc)
+        return {"token": session_token, "user": sanitize_telegram_user(user_doc)}
+
     ensure_mongo_indexes()
     session_token = new_session_token()
     now = mongo_now()
@@ -471,7 +577,7 @@ def save_telegram_session(normalized: dict[str, Any], verified: bool) -> dict[st
         "firstName": normalized["first_name"],
         "lastName": normalized["last_name"],
         "photoUrl": photo_url,
-        "verified": verified,
+        "verified": True,
         "sessionTokenHash": hash_text(session_token),
         "sessionCreatedAt": now,
         "lastSeen": now,
@@ -482,12 +588,12 @@ def save_telegram_session(normalized: dict[str, Any], verified: bool) -> dict[st
         upsert=True,
     )
     saved = db.telegram_users.find_one({"telegramId": normalized["id"]}) or doc
+    notify_admin_telegram_login(saved)
     return {"token": session_token, "user": sanitize_telegram_user(saved)}
 
 
 def create_telegram_session(payload: dict[str, Any]) -> dict[str, Any]:
-    normalized, verified = verify_telegram_payload(payload)
-    return save_telegram_session(normalized, verified)
+    return create_verified_telegram_session(payload)
 
 
 def create_verified_telegram_session(payload: dict[str, Any]) -> dict[str, Any]:
@@ -498,18 +604,7 @@ def create_verified_telegram_session(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_telegram_session_from_bot_user(user: dict[str, Any]) -> dict[str, Any]:
-    normalized = {
-        "id": str(user.get("id") or ""),
-        "username": str(user.get("username") or "").strip().lstrip("@"),
-        "first_name": str(user.get("first_name") or "").strip(),
-        "last_name": str(user.get("last_name") or "").strip(),
-        "photo_url": "",
-        "auth_date": str(int(time.time())),
-        "hash": "",
-    }
-    if not normalized["id"]:
-        raise PermissionError("Telegram Bot API khong tra user id.")
-    return save_telegram_session(normalized, True)
+    raise PermissionError("Phuong thuc nay da bi tat. Chi chap nhan dang nhap bang Telegram API chinh thuc.")
 
 
 def telegram_session_token_from_request(parsed: Any, body: dict[str, Any], headers: Any) -> str:
@@ -529,10 +624,12 @@ def telegram_session_token_from_request(parsed: Any, body: dict[str, Any], heade
 
 
 def get_telegram_user_from_request(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any] | None:
-    if not mongo_enabled():
-        return None
     token = telegram_session_token_from_request(parsed, body, headers)
     if not token:
+        return None
+    if token.startswith(STATELESS_ADMIN_SESSION_PREFIX):
+        return decode_admin_telegram_session_token(token)
+    if not mongo_enabled():
         return None
     ensure_mongo_indexes()
     db = get_mongo_db()
@@ -543,18 +640,23 @@ def get_telegram_user_from_request(parsed: Any, body: dict[str, Any], headers: A
     return user
 
 
-def require_telegram_user(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any]:
+def require_admin_telegram_user(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any]:
     user = get_telegram_user_from_request(parsed, body, headers)
     if not user:
-        raise PermissionError("Vui long dang nhap Telegram truoc.")
+        raise PermissionError("He thong chi danh cho Admin. Vui long dang nhap bang Telegram API.")
+    if not user.get("verified"):
+        raise PermissionError("Phien Telegram chua xac thuc bang Telegram API. Khong chap nhan phuong thuc khac.")
+    if not is_admin_telegram_id(user.get("telegramId")):
+        raise ForbiddenError("Truy cap bi tu choi. Chi tai khoan Admin Telegram duoc uy quyen moi duoc vao.")
     return user
+
+
+def require_telegram_user(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any]:
+    return require_admin_telegram_user(parsed, body, headers)
 
 
 def require_verified_telegram_user(parsed: Any, body: dict[str, Any], headers: Any) -> dict[str, Any]:
-    user = require_telegram_user(parsed, body, headers)
-    if not user.get("verified"):
-        raise PermissionError("Phien Telegram cu/local khong hop le. Hay dang nhap bang Telegram API.")
-    return user
+    return require_admin_telegram_user(parsed, body, headers)
 
 
 def create_telegram_qr_login() -> dict[str, Any]:
@@ -1251,6 +1353,7 @@ def lookup_mbbank_session_by_token(token: str) -> dict[str, Any] | None:
         now = mongo_now()
         doc = db.mbbank_sessions.find_one(
             {
+                "telegramId": ADMIN_TELEGRAM_ID,
                 "$or": [{"publicTokenHash": token_hash}, {"tokenHash": token_hash}],
                 "$and": [
                     {"$or": [{"revokedAt": None}, {"revokedAt": {"$exists": False}}]},
@@ -1304,21 +1407,24 @@ def revoke_mbbank_session(telegram_user: dict[str, Any], session_id: str) -> dic
 
 
 def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not telegram_user or not telegram_user.get("verified") or not is_admin_telegram_id(telegram_user.get("telegramId")):
+        raise ForbiddenError("Chi Admin Telegram da xac thuc qua Telegram API moi duoc tao phien.")
     mode = str(body.get("mode") or "real").lower()
-    if mode not in {"mock", "real"}:
-        raise ValueError("mode chi nhan 'mock' hoac 'real'.")
+    if mode != "real":
+        raise ForbiddenError("Che do free/mock da bi tat. Chi ho tro tao phien that cho Admin.")
     bank = normalize_bank(body)
     username = require_text(body, "username", "ten dang nhap")
     password = str(body.get("password") or "")
-    if mode == "real" and not password:
+    if not password:
         raise ValueError("Thieu mat khau de tao token API that.")
     account_no = account_number_from_body(body)
-    if mode == "real" and not account_no:
+    if not account_no:
         raise ValueError("Hay bam Kiem tra tai khoan, chon mot tai khoan MB, roi moi tao phien.")
     ttl_days = read_int(body, "ttl_days", default=DEFAULT_TOKEN_TTL_DAYS, minimum=1, maximum=365)
     created_at = time.time()
     session = {
         "v": TOKEN_VERSION,
+        "owner_telegram_id": ADMIN_TELEGRAM_ID,
         "mode": mode,
         "bank": bank,
         "username": username,
@@ -1392,7 +1498,7 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
 def decode_session_token(token: str) -> dict[str, Any]:
     if not token:
         raise ValueError("Thieu token.")
-    encrypted_token, _token_doc = encrypted_token_from_public(token)
+    encrypted_token, token_doc = encrypted_token_from_public(token)
     try:
         raw = token_cipher().decrypt(encrypted_token.encode("ascii"))
         session = json.loads(raw.decode("utf-8"))
@@ -1400,6 +1506,14 @@ def decode_session_token(token: str) -> dict[str, Any]:
         raise ValueError("Token khong hop le hoac khong dung MBBANK_TOKEN_SECRET.") from exc
     if not isinstance(session, dict) or session.get("v") != TOKEN_VERSION:
         raise ValueError("Token khong dung phien ban ho tro.")
+    if str(session.get("mode") or "").lower() != "real":
+        raise ForbiddenError("Che do free/mock da bi tat.")
+    owner_id = str(session.get("owner_telegram_id") or "").strip()
+    if owner_id:
+        if not is_admin_telegram_id(owner_id):
+            raise ForbiddenError("Token khong thuoc quyen Admin.")
+    elif token_doc is None:
+        raise ForbiddenError("Token cu khong co xac thuc Admin. Hay dang nhap Admin Telegram de tao token moi.")
     if float(session.get("expires_at", 0)) < time.time():
         raise ValueError("Token da het han. Hay tao token moi.")
     normalize_bank(session)
@@ -2449,6 +2563,8 @@ def classify_error(exc: Exception) -> tuple[int, dict[str, Any]]:
         }
     if isinstance(exc, (CapchaError, BankNotFoundError, MBBankError)):
         return HTTPStatus.BAD_GATEWAY, {"type": exc.__class__.__name__, "message": str(exc)}
+    if isinstance(exc, ForbiddenError):
+        return HTTPStatus.FORBIDDEN, {"type": "Forbidden", "message": str(exc)}
     if isinstance(exc, PermissionError):
         return HTTPStatus.UNAUTHORIZED, {"type": "Unauthorized", "message": str(exc)}
     if isinstance(exc, PyMongoError):
@@ -2546,9 +2662,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     def handle_read_action(self, parsed: Any, body: dict[str, Any]) -> None:
         cache_token = token_from_request(parsed, body, self.headers)
         body, token_info = apply_token_session(parsed, body, self.headers)
-        mode = str(body.get("mode") or ("real" if token_info else "mock")).lower()
-        if mode not in {"mock", "real"}:
-            raise ValueError("mode chi nhan 'mock' hoac 'real'.")
+        if token_info is None:
+            require_admin_telegram_user(parsed, body, self.headers)
+        mode = str(body.get("mode") or "real").lower()
+        if mode != "real":
+            raise ForbiddenError("Che do free/mock da bi tat. Chi ho tro che do that danh cho Admin.")
         action = API_ROUTE_ACTIONS.get(parsed.path) or require_text(body, "action", "action")
         history_cache: dict[str, Any] | None = None
         history_cache_seconds = configured_history_cache_seconds()
@@ -2587,7 +2705,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-        data = mock_action(action, body) if mode == "mock" else real_action(action, body)
+        data = real_action(action, body)
         if (
             action == "transaction_history"
             and mode == "real"
@@ -2647,6 +2765,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if token_info is None:
             raise ValueError("Token khong hop le hoac khong tim thay phien MB da luu.")
         mode = str(body.get("mode") or "real").lower()
+        if mode != "real":
+            raise ForbiddenError("Che do free/mock da bi tat.")
         limit = read_int(body, "limit", default=20, minimum=1, maximum=50)
         days = read_int(body, "days", default=30, minimum=1, maximum=90)
         account_no = account_number_from_body(body)
@@ -2668,7 +2788,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     extra_headers={"X-MBBank-Cache": "HIT", "X-MBBank-Cache-Seconds": str(cache_seconds)},
                 )
                 return
-        data = mock_action("transaction_history", body) if mode == "mock" else real_action("transaction_history", body)
+        data = real_action("transaction_history", body)
         if mode == "real":
             write_history_cache(
                 token,
@@ -2705,18 +2825,23 @@ class ApiHandler(BaseHTTPRequestHandler):
                 response_payload(
                     ok=True,
                     action="health",
-                    mode="local",
+                    mode="admin_only",
                     data={
-                        "service": "MBBank API Token Gateway",
-                        "version": "2.0",
+                        "service": "MBBank Private Admin Gateway",
+                        "version": "3.0",
                         "python": sys.version.split()[0],
                         "mbbank_lib": getattr(mbbank, "__version__", "unknown"),
+                        "access_policy": "admin_only",
+                        "free_access": False,
+                        "auth_method": "telegram_api_only",
                         "token_mode": "stateless",
                         "secret_configured": secret_is_configured(),
                         "mongo_enabled": mongo_enabled(),
                         "mongo_db": configured_mongo_db_name() if mongo_enabled() else None,
+                        "history_cache_seconds": configured_history_cache_seconds(),
                         "telegram_auth": {
                             **get_telegram_bot_config(),
+                            "adminOnly": True,
                             "manual_login": False,
                         },
                         "supported_banks": SUPPORTED_BANKS,
@@ -2733,8 +2858,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 response_payload(
                     ok=True,
                     action="auth.config",
-                    mode="local",
+                    mode="admin_only",
                     data={
+                        "adminOnly": True,
+                        "freeAccess": False,
+                        "authMethod": "telegram_api_only",
                         "mongo_enabled": mongo_enabled(),
                         "manual_login": False,
                         **bot_config,
@@ -2760,14 +2888,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/sessions":
             try:
                 body = request_body_from_query(parsed)
-                user = require_verified_telegram_user(parsed, body, self.headers)
+                user = require_admin_telegram_user(parsed, body, self.headers)
+                sessions = list_mbbank_sessions(user, include_token=True) if mongo_enabled() else []
                 self.send_json(
                     HTTPStatus.OK,
                     response_payload(
                         ok=True,
                         action="sessions.list",
                         mode="telegram",
-                        data={"user": sanitize_telegram_user(user), "sessions": list_mbbank_sessions(user, include_token=True)},
+                        data={"user": sanitize_telegram_user(user), "sessions": sessions},
                     ),
                 )
             except Exception as exc:
@@ -2827,34 +2956,36 @@ class ApiHandler(BaseHTTPRequestHandler):
                 )
                 return
             if parsed.path == "/api/auth/logout":
-                user = require_telegram_user(parsed, body, self.headers)
-                ensure_mongo_indexes()
-                get_mongo_db().telegram_users.update_one(
-                    {"telegramId": str(user.get("telegramId"))},
-                    {"$set": {"sessionTokenHash": "", "lastSeen": mongo_now()}},
-                )
+                user = require_admin_telegram_user(parsed, body, self.headers)
+                if mongo_enabled():
+                    ensure_mongo_indexes()
+                    get_mongo_db().telegram_users.update_one(
+                        {"telegramId": str(user.get("telegramId"))},
+                        {"$set": {"sessionTokenHash": "", "lastSeen": mongo_now()}},
+                    )
                 self.send_json(HTTPStatus.OK, response_payload(ok=True, action="auth.logout", mode="telegram", data={"logged_out": True}))
                 return
             if parsed.path == "/api/sessions":
-                user = require_verified_telegram_user(parsed, body, self.headers)
+                user = require_admin_telegram_user(parsed, body, self.headers)
+                sessions = list_mbbank_sessions(user, include_token=True) if mongo_enabled() else []
                 self.send_json(
                     HTTPStatus.OK,
                     response_payload(
                         ok=True,
                         action="sessions.list",
                         mode="telegram",
-                        data={"user": sanitize_telegram_user(user), "sessions": list_mbbank_sessions(user, include_token=True)},
+                        data={"user": sanitize_telegram_user(user), "sessions": sessions},
                     ),
                 )
                 return
             if parsed.path == "/api/session/revoke":
-                user = require_verified_telegram_user(parsed, body, self.headers)
+                user = require_admin_telegram_user(parsed, body, self.headers)
                 session_id = require_text(body, "session_id", "session_id")
                 data = revoke_mbbank_session(user, session_id)
                 self.send_json(HTTPStatus.OK, response_payload(ok=True, action="session.revoke", mode="telegram", data=data))
                 return
             if parsed.path == "/api/session":
-                telegram_user = require_verified_telegram_user(parsed, body, self.headers) if mongo_enabled() else None
+                telegram_user = require_admin_telegram_user(parsed, body, self.headers)
                 data = create_session_token(body, telegram_user=telegram_user)
                 self.send_json(HTTPStatus.OK, response_payload(ok=True, action="session.create", mode=mode, data=data))
                 return

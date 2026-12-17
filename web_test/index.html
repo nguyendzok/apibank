@@ -3,199 +3,361 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>MBBank Session Gateway</title>
-    <link rel="stylesheet" href="/style.css" />
+    <meta name="description" content="MBBank Private Admin Gateway — Xác thực quản trị qua Telegram API chính thức." />
+    <meta name="theme-color" content="#07090d" />
+    <title>MBBank Admin Gateway</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230d1118'/%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='none' stroke='%2310b981' stroke-opacity='0.45' stroke-width='2'/%3E%3Cpath d='M18 44V20h6l8 13 8-13h6v24h-6V30l-8 12-8-12v14z' fill='%2334d399'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/style.css?v=20261217-admin3" />
   </head>
   <body>
-    <main class="app-shell">
-      <header class="app-header">
-        <div class="brand-block">
-          <div class="brand-mark">MB</div>
-          <div>
-            <h1>MBBank Session Gateway</h1>
-            <p>Lưu phiên bằng Telegram API, quản lý token MBBank trên MongoDB.</p>
+    <div class="ambient-glow" aria-hidden="true"></div>
+    <div class="ambient-grain" aria-hidden="true"></div>
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+    <!-- LOCKED VIEW: ADMIN-ONLY TELEGRAM API GATE -->
+    <main id="authGate" class="auth-gate">
+      <section class="gate-shell" aria-labelledby="gateTitle">
+        <div class="gate-top">
+          <div class="vault-emblem" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none">
+              <rect x="2" y="2" width="36" height="36" rx="10" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
+              <path d="M11 27.5V12.5h4.2L20 20.4l4.8-7.9H29v15h-3.9v-8.8L20 26.6l-5.1-7.9v8.8H11Z" fill="currentColor" />
+            </svg>
+          </div>
+          <div class="gate-pills">
+            <span class="pill pill-restricted">
+              <span class="dot"></span>
+              Admin Only
+            </span>
+            <span class="pill" id="gateHealthBadge">Đang kết nối</span>
           </div>
         </div>
-        <div class="status-row">
-          <span class="status-pill" id="healthStatus">Đang kiểm tra</span>
-          <span class="status-pill muted" id="telegramStatus">Chưa đăng nhập</span>
+
+        <div class="gate-heading">
+          <span class="eyebrow">Private Banking Vault · v3.0</span>
+          <h1 id="gateTitle">MBBank Admin Gateway</h1>
+          <p>
+            Hệ thống quản trị nội bộ, không mở sử dụng miễn phí. Chỉ tài khoản Admin được ủy quyền
+            xác thực trực tiếp qua Telegram API chính thức mới có quyền truy cập.
+          </p>
+        </div>
+
+        <div class="gate-auth-panel">
+          <div class="gate-panel-head">
+            <span class="panel-label">Telegram Login API</span>
+            <span class="bot-chip" id="botReadyBadge">Đang kiểm tra bot</span>
+          </div>
+
+          <div class="telegram-widget-stage" id="telegramWidgetHost">
+            <div class="widget-skeleton" aria-hidden="true"></div>
+          </div>
+
+          <div class="gate-alert" id="gateAlert" role="status">
+            Đang tải cấu hình Telegram Login API...
+          </div>
+
+          <button type="button" class="btn btn-secondary btn-full" id="checkTelegram">
+            <svg class="btn-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6M16.5 3.5v3.2h-3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            Kiểm tra phiên đã xác thực
+          </button>
+        </div>
+
+        <ul class="policy-list" aria-label="Chính sách bảo mật">
+          <li>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 2.5 4 5v4.6c0 3.7 2.5 6.8 6 7.9 3.5-1.1 6-4.2 6-7.9V5l-6-2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              <path d="m7.6 10.2 1.7 1.7 3.3-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Chỉ chấp nhận chữ ký HMAC-SHA256 từ Telegram Login API.</span>
+          </li>
+          <li>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="4.5" y="9" width="11" height="7.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+              <path d="M7 9V6.5a3 3 0 0 1 6 0V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span>Từ chối mọi tài khoản Telegram khác, đăng nhập thủ công hoặc chế độ free.</span>
+          </li>
+          <li>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M3.5 10.2 16.5 4l-3.2 12-4.1-3.1-2.5 1.8.4-3.4 6.2-4.7-7.7 4.2-2.1-.6Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+            </svg>
+            <span>Gửi thông báo xác nhận ngay về Telegram Admin khi đăng nhập thành công.</span>
+          </li>
+        </ul>
+
+        <footer class="gate-footer">
+          <span id="gateOriginLabel">apibank-mb.vercel.app</span>
+          <span>Strict Telegram API Gate</span>
+        </footer>
+      </section>
+    </main>
+
+    <!-- UNLOCKED VIEW: ADMIN CONSOLE (VISIBLE ONLY AFTER VERIFIED ADMIN TELEGRAM LOGIN) -->
+    <div id="adminWorkspace" class="console-shell" hidden>
+      <header class="topbar">
+        <div class="topbar-brand">
+          <div class="vault-emblem sm" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none">
+              <rect x="2" y="2" width="36" height="36" rx="10" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
+              <path d="M11 27.5V12.5h4.2L20 20.4l4.8-7.9H29v15h-3.9v-8.8L20 26.6l-5.1-7.9v8.8H11Z" fill="currentColor" />
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title-row">
+              <h1>MBBank Gateway</h1>
+              <span class="pill pill-ok">Admin Verified</span>
+            </div>
+            <p class="brand-sub">Quản lý phiên &amp; token đọc giao dịch MBBank riêng tư</p>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <span class="pill" id="healthStatus">
+            <span class="dot"></span>
+            Đang kiểm tra
+          </span>
+
+          <div class="admin-profile" id="telegramUserBox">
+            <div class="avatar-fallback is-live">AD</div>
+            <div class="admin-profile-meta">
+              <strong>Admin</strong>
+              <span>Telegram API</span>
+            </div>
+          </div>
+
+          <button type="button" class="btn btn-danger-ghost" id="logoutTelegram">
+            <svg class="btn-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M8 16.5H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h3M13 13.5l3.5-3.5L13 6.5M16.5 10H8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            Đăng xuất
+          </button>
         </div>
       </header>
 
-      <section class="workspace">
-        <aside class="side-stack">
-          <section class="card accent-card">
-            <div class="card-head">
+      <section class="kpi-strip" aria-label="Tổng quan hệ thống">
+        <article class="kpi-card">
+          <span class="kpi-label">Phiên đang lưu</span>
+          <strong class="kpi-value mono" id="kpiSessionCount">0</strong>
+          <span class="kpi-sub" id="kpiStorageMode">Chưa kết nối MongoDB</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Tài khoản MB đang chọn</span>
+          <strong class="kpi-value mono" id="kpiActiveAccount">Chưa chọn</strong>
+          <span class="kpi-sub" id="kpiActiveHolder">Chọn phiên đã lưu hoặc tạo phiên mới</span>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Bảo mật &amp; Cache</span>
+          <strong class="kpi-value" id="kpiPolicyText">Telegram API Only</strong>
+          <span class="kpi-sub" id="kpiCacheTtl">Cache lịch sử mặc định 15 giây</span>
+        </article>
+      </section>
+
+      <main class="console-grid">
+        <aside class="control-rail">
+          <!-- ACTIVE SESSION PANEL -->
+          <section class="panel panel-highlight" id="activeSessionBox" hidden>
+            <div class="panel-head">
               <div>
-                <span class="eyebrow">Telegram API</span>
-                <h2 id="telegramCardTitle">Đăng nhập Telegram</h2>
+                <span class="eyebrow">Active Session</span>
+                <h2>Phiên MBBank đang dùng</h2>
               </div>
-              <span class="mini-badge" id="botReadyBadge">Đang tải</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="newMbbankSession">Tạo phiên khác</button>
             </div>
 
-            <div class="telegram-user" id="telegramUserBox">
-              <div class="avatar-fallback">TG</div>
-              <div>
-                <strong>Chưa có phiên Telegram</strong>
-                <span>Dùng Telegram Login Widget để tạo phiên đã ký và lưu trên MongoDB.</span>
+            <div class="active-account-hero">
+              <span class="active-label">Tài khoản liên kết</span>
+              <strong class="active-number mono" id="activeSessionName">Chưa chọn phiên</strong>
+              <small class="active-meta mono" id="activeSessionMeta">Token đang lưu trong trình duyệt</small>
+            </div>
+
+            <div class="quick-links">
+              <div class="quick-link-row">
+                <div>
+                  <span class="quick-link-label">Endpoint 20 GD trực tiếp</span>
+                  <code class="mono" id="directHistoryPreview">/historyapimbb/...</code>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="copyHistoryUrl">Copy link</button>
+              </div>
+              <div class="quick-link-row">
+                <div>
+                  <span class="quick-link-label">Endpoint kiểm tra số dư</span>
+                  <code class="mono" id="balanceUrlPreview">/api/balance?token=...</code>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="copyBalanceUrl">Copy link</button>
               </div>
             </div>
 
-            <div class="telegram-widget-card" id="telegramWidgetHost"></div>
-
-            <div class="hint-panel" id="telegramHint">
-              Cần cấu hình TELEGRAM_BOT_TOKEN và bot username để dùng Telegram API.
-            </div>
-
-            <div class="action-row one" id="telegramSessionActions">
-              <button id="checkTelegram">Kiểm tra phiên</button>
-              <button class="danger" id="logoutTelegram" hidden>Đăng xuất Telegram</button>
+            <div class="action-grid three">
+              <button type="button" class="btn btn-primary" id="checkBalance">Số dư</button>
+              <button type="button" class="btn btn-secondary" id="checkHistory">Lịch sử 20 GD</button>
+              <button type="button" class="btn btn-secondary" id="sessionInfo">Chi tiết</button>
             </div>
           </section>
 
-          <section class="card">
-            <div class="card-head">
+          <!-- CREATE MBBANK SESSION PANEL -->
+          <section class="panel" id="mbLoginPanel">
+            <div class="panel-head">
               <div>
-                <span class="eyebrow">MBBank</span>
-                <h2 id="mbCardTitle">Tạo phiên MBBank</h2>
+                <span class="eyebrow">MBBank Connect</span>
+                <h2 id="mbCardTitle">Tạo phiên MBBank mới</h2>
               </div>
+              <span class="mini-tag">Real Mode</span>
             </div>
 
-            <div class="active-session" id="activeSessionBox" hidden>
-              <div>
-                <span>Phiên đang chọn</span>
-                <strong id="activeSessionName">Chưa chọn phiên</strong>
-                <small id="activeSessionMeta">Token sẽ tự dùng tài khoản MB đã lưu.</small>
-              </div>
-              <button id="newMbbankSession">Tạo phiên khác</button>
-            </div>
+            <div class="form-stack">
+              <label class="field">
+                <span>Ngân hàng</span>
+                <select id="bank">
+                  <option value="MB">MBBank — Ngân hàng Quân đội</option>
+                </select>
+              </label>
 
-            <div id="mbLoginPanel">
-              <div class="form-grid two">
-                <label>
-                  <span>API key server</span>
-                  <input id="apiKey" type="password" placeholder="X-API-Key nếu có" />
-                </label>
-                <label>
-                  <span>Ngân hàng</span>
-                  <select id="bank">
-                    <option value="MB">MBBank</option>
-                  </select>
-                </label>
-              </div>
-
-              <div class="form-grid two">
-                <label>
+              <div class="form-row two">
+                <label class="field">
                   <span>Tên đăng nhập MB</span>
                   <input id="username" autocomplete="username" placeholder="Username app MB" />
                 </label>
-                <label>
+                <label class="field">
                   <span>Mật khẩu MB</span>
-                  <input id="password" type="password" autocomplete="current-password" placeholder="Mật khẩu MB" />
+                  <div class="input-with-action">
+                    <input id="password" type="password" autocomplete="current-password" placeholder="••••••••" />
+                    <button type="button" class="input-toggle" id="togglePassword" aria-label="Hiện mật khẩu">Hiện</button>
+                  </div>
                 </label>
               </div>
 
-              <div class="form-grid three">
-                <label>
-                  <span>Hạn token</span>
-                  <input id="ttlDays" type="number" min="1" max="365" value="30" />
+              <div class="form-row three">
+                <label class="field">
+                  <span>Hạn (ngày)</span>
+                  <input id="ttlDays" class="mono" type="number" min="1" max="365" value="30" />
                 </label>
-                <label>
-                  <span>Timeout</span>
-                  <input id="timeout" type="number" min="5" max="120" value="25" />
+                <label class="field">
+                  <span>Timeout (s)</span>
+                  <input id="timeout" class="mono" type="number" min="5" max="120" value="25" />
                 </label>
-                <label>
-                  <span>Thử captcha</span>
-                  <input id="retryTimes" type="number" min="1" max="30" value="6" />
+                <label class="field">
+                  <span>Captcha</span>
+                  <input id="retryTimes" class="mono" type="number" min="1" max="30" value="3" />
                 </label>
               </div>
 
-              <div class="action-row two">
-                <button id="checkAccounts">Kiểm tra tài khoản</button>
-                <button class="primary" id="createToken">Tạo và lưu phiên</button>
-              </div>
-
-              <label id="accountSelectPanel">
-                <span>Chọn tài khoản MB</span>
+              <label class="field" id="accountSelectPanel">
+                <span>Tài khoản MBBank nguồn</span>
                 <select id="mbAccount" disabled>
-                  <option value="">Bấm kiểm tra tài khoản trước</option>
+                  <option value="">Bấm Kiểm tra tài khoản trước</option>
                 </select>
               </label>
-            </div>
 
-            <div class="action-row three">
-              <button id="sessionInfo">Kiểm tra token</button>
-              <button id="checkBalance">Kiểm tra số dư</button>
-              <button id="checkHistory">Lịch sử 20 GD</button>
-              <button id="copyToken">Copy token</button>
+              <div class="action-grid two">
+                <button type="button" class="btn btn-secondary" id="checkAccounts">1. Kiểm tra TK</button>
+                <button type="button" class="btn btn-primary" id="createToken">2. Tạo &amp; lưu phiên</button>
+              </div>
             </div>
+          </section>
 
-            <label>
-              <span>Token hiện tại</span>
-              <input id="token" spellcheck="false" placeholder="Token 28 ký tự" />
+          <!-- TOKEN BOX PANEL -->
+          <section class="panel panel-compact">
+            <div class="panel-head compact">
+              <div>
+                <span class="eyebrow">Access Token</span>
+                <h2>Token hiện tại</h2>
+              </div>
+              <button type="button" class="btn btn-ghost btn-xs" id="copyToken">Copy token</button>
+            </div>
+            <label class="field">
+              <span class="sr-only">Token MBBank hiện tại</span>
+              <input id="token" class="mono" spellcheck="false" placeholder="Token phiên MBBank của Admin" />
             </label>
+            <div class="action-grid three" id="quickTokenActions">
+              <button type="button" class="btn btn-ghost btn-sm" id="quickInfoBtn">Thông tin</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="quickBalanceBtn">Số dư</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="quickHistoryBtn">20 GD</button>
+            </div>
           </section>
         </aside>
 
-        <section class="main-stack">
-          <section class="card workbench">
-            <div class="card-head">
+        <section class="data-stage">
+          <!-- SAVED SESSIONS VAULT -->
+          <section class="panel vault-panel">
+            <div class="panel-head">
               <div>
-                <span class="eyebrow">MongoDB</span>
-                <h2>Phiên đang lưu</h2>
+                <span class="eyebrow">Session Vault</span>
+                <h2>Phiên MBBank đã lưu</h2>
               </div>
-              <button id="loadSessions">Tải lại</button>
+              <div class="head-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="loadSessions">Tải lại</button>
+                <button type="button" class="btn btn-danger-ghost btn-sm" id="revokeSession">Thu hồi phiên</button>
+              </div>
             </div>
 
-            <div class="session-toolbar">
-              <label>
-                <span>Token đã lưu</span>
-                <select id="savedSessions" hidden>
-                  <option value="">Chưa có phiên</option>
-                </select>
-                <div class="session-buttons" id="sessionButtons">
-                  <span>Chưa có phiên</span>
-                </div>
-              </label>
-              <button id="revokeSession">Thu hồi phiên</button>
+            <select id="savedSessions" hidden>
+              <option value="">Chọn phiên đã lưu</option>
+            </select>
+
+            <div class="session-chips" id="sessionButtons">
+              <div class="empty-inline">Chưa có phiên nào được lưu.</div>
             </div>
 
-            <div class="session-table-wrap">
-              <table class="session-table">
+            <div class="table-frame">
+              <table class="data-table">
                 <thead>
                   <tr>
                     <th>Ngân hàng</th>
-                    <th>Tài khoản</th>
+                    <th>Số tài khoản</th>
+                    <th>Chủ tài khoản</th>
                     <th>Trạng thái</th>
                     <th>Hết hạn</th>
                   </tr>
                 </thead>
                 <tbody id="sessionTableBody">
                   <tr>
-                    <td colspan="4">Chưa có phiên</td>
+                    <td colspan="5" class="empty-cell">Chưa có phiên MBBank nào trong hệ thống.</td>
                   </tr>
                 </tbody>
               </table>
             </div>
           </section>
 
-          <section class="card output-card">
-            <div class="card-head">
-              <div>
-                <span class="eyebrow">System</span>
-                <h2>JSON hệ thống</h2>
+          <!-- LIVE JSON & API DOCS INSPECTOR -->
+          <section class="panel inspector-panel">
+            <div class="panel-head">
+              <div class="inspector-title-group">
+                <div>
+                  <span class="eyebrow">Live Console</span>
+                  <h2>Inspector &amp; Tài liệu API</h2>
+                </div>
+                <span class="meta-badge mono" id="responseMetaBadge">READY</span>
               </div>
-              <div class="card-actions">
-                <button id="apiDocs">Tài liệu API</button>
-                <button id="copyJson">Copy JSON</button>
+
+              <div class="head-actions">
+                <div class="segmented" role="tablist" aria-label="Chế độ xem console">
+                  <button type="button" class="seg-btn is-active" id="tabOutput" role="tab" aria-selected="true">Kết quả JSON</button>
+                  <button type="button" class="seg-btn" id="apiDocs" role="tab" aria-selected="false">Tài liệu API</button>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="copyJson">Copy JSON</button>
               </div>
             </div>
-            <pre id="jsonOutput">{}</pre>
+
+            <div class="code-frame">
+              <pre id="jsonOutput" class="mono">{}</pre>
+            </div>
           </section>
         </section>
-      </section>
-    </main>
+      </main>
+    </div>
 
-    <script src="/app.js?v=20260628-history20"></script>
+    <script src="/app.js?v=20261217-admin3"></script>
   </body>
 </html>

@@ -1,49 +1,85 @@
+const authGate = document.querySelector("#authGate");
+const adminWorkspace = document.querySelector("#adminWorkspace");
+const gateHealthBadge = document.querySelector("#gateHealthBadge");
+const gateAlert = document.querySelector("#gateAlert");
+const gateOriginLabel = document.querySelector("#gateOriginLabel");
+const toastStack = document.querySelector("#toastStack");
+
 const output = document.querySelector("#jsonOutput");
+const responseMetaBadge = document.querySelector("#responseMetaBadge");
+const tabOutput = document.querySelector("#tabOutput");
+const apiDocsButton = document.querySelector("#apiDocs");
+
 const healthStatus = document.querySelector("#healthStatus");
-const apiKeyInput = document.querySelector("#apiKey");
 const tokenInput = document.querySelector("#token");
 const savedSessions = document.querySelector("#savedSessions");
-const telegramStatus = document.querySelector("#telegramStatus");
 const telegramUserBox = document.querySelector("#telegramUserBox");
-const telegramHint = document.querySelector("#telegramHint");
 const telegramWidgetHost = document.querySelector("#telegramWidgetHost");
 const botReadyBadge = document.querySelector("#botReadyBadge");
 const sessionTableBody = document.querySelector("#sessionTableBody");
-const telegramCardTitle = document.querySelector("#telegramCardTitle");
 const checkTelegramButton = document.querySelector("#checkTelegram");
 const logoutTelegramButton = document.querySelector("#logoutTelegram");
+
 const mbCardTitle = document.querySelector("#mbCardTitle");
 const mbLoginPanel = document.querySelector("#mbLoginPanel");
 const activeSessionBox = document.querySelector("#activeSessionBox");
 const activeSessionName = document.querySelector("#activeSessionName");
 const activeSessionMeta = document.querySelector("#activeSessionMeta");
+const directHistoryPreview = document.querySelector("#directHistoryPreview");
+const balanceUrlPreview = document.querySelector("#balanceUrlPreview");
 const mbAccountSelect = document.querySelector("#mbAccount");
 const sessionButtons = document.querySelector("#sessionButtons");
 
-const API_KEY = "mbbank_api_key";
+const kpiSessionCount = document.querySelector("#kpiSessionCount");
+const kpiStorageMode = document.querySelector("#kpiStorageMode");
+const kpiActiveAccount = document.querySelector("#kpiActiveAccount");
+const kpiActiveHolder = document.querySelector("#kpiActiveHolder");
+const kpiCacheTtl = document.querySelector("#kpiCacheTtl");
+
 const ACTIVE_TOKEN_KEY = "mbbank_active_token";
 const TELEGRAM_TOKEN_KEY = "mbbank_telegram_session";
 const TELEGRAM_USER_KEY = "mbbank_telegram_user";
 const PUBLIC_TOKEN_LENGTH = 28;
 const PUBLIC_TOKEN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const PUBLIC_TOKEN_RE = new RegExp(`^[${PUBLIC_TOKEN_ALPHABET}]{${PUBLIC_TOKEN_LENGTH}}$`);
+const STATELESS_TOKEN_RE = /^[A-Za-z0-9_-]{80,}$/;
 const SAMPLE_PUBLIC_TOKEN = "MB23456789ABCDEFGHJKLMNPQRST";
 
 let telegramUser = null;
 let sessionsCache = [];
 let authConfig = {};
+let healthInfo = {};
 let checkedAccounts = [];
 let activeMbbankSession = null;
+let lastOutputData = { ok: true, status: "Admin session ready" };
 
-apiKeyInput.value = localStorage.getItem(API_KEY) || "";
-tokenInput.value = localStorage.getItem(ACTIVE_TOKEN_KEY) || "";
-if (tokenInput.value && !PUBLIC_TOKEN_RE.test(tokenInput.value.trim())) {
-  tokenInput.value = "";
-  localStorage.removeItem(ACTIVE_TOKEN_KEY);
+if (gateOriginLabel) {
+  gateOriginLabel.textContent = window.location.host || "apibank-mb.vercel.app";
+}
+
+function showToast(message, tone = "ok") {
+  if (!toastStack) return;
+  const el = document.createElement("div");
+  el.className = `toast ${tone}`;
+  el.innerHTML = `<span class="toast-dot" aria-hidden="true"></span><span>${escapeHtml(message)}</span>`;
+  toastStack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transform = "translateY(6px)";
+    el.style.transition = "opacity 200ms ease, transform 200ms ease";
+    setTimeout(() => el.remove(), 220);
+  }, 2800);
+}
+
+function setGateAlert(message, tone = "") {
+  if (!gateAlert) return;
+  gateAlert.textContent = message;
+  gateAlert.className = `gate-alert${tone ? ` is-${tone}` : ""}`;
 }
 
 function value(id) {
-  return document.querySelector(`#${id}`).value.trim();
+  const el = document.querySelector(`#${id}`);
+  return el ? el.value.trim() : "";
 }
 
 function numberValue(id, fallback) {
@@ -55,13 +91,9 @@ function getTelegramToken() {
   return localStorage.getItem(TELEGRAM_TOKEN_KEY) || "";
 }
 
-function cachedTelegramUser() {
-  try {
-    const cached = JSON.parse(localStorage.getItem(TELEGRAM_USER_KEY) || "null");
-    return cached && cached.telegramId ? cached : null;
-  } catch {
-    return null;
-  }
+function isValidTokenFormat(token) {
+  const clean = String(token || "").trim();
+  return PUBLIC_TOKEN_RE.test(clean) || STATELESS_TOKEN_RE.test(clean);
 }
 
 function normalizeTelegramUser(user, fallback = null) {
@@ -73,12 +105,17 @@ function normalizeTelegramUser(user, fallback = null) {
     lastName: String(user.lastName || user.last_name || fallback?.lastName || ""),
     photoUrl: safePhotoUrl(user.photoUrl || user.photo_url || fallback?.photoUrl || ""),
     verified: Boolean(user.verified ?? fallback?.verified),
+    isAdmin: Boolean(user.isAdmin ?? fallback?.isAdmin),
   };
+}
+
+function isAuthorizedAdmin(user) {
+  return Boolean(user && user.verified === true && user.isAdmin === true && user.telegramId);
 }
 
 function rememberTelegramUser(user) {
   const normalized = normalizeTelegramUser(user, telegramUser);
-  if (!normalized?.telegramId) return null;
+  if (!isAuthorizedAdmin(normalized)) return null;
   telegramUser = normalized;
   localStorage.setItem(TELEGRAM_USER_KEY, JSON.stringify(normalized));
   return normalized;
@@ -93,8 +130,6 @@ function clearTelegramSession() {
 function apiHeaders(json = true) {
   const headers = {};
   if (json) headers["Content-Type"] = "application/json";
-  const apiKey = value("apiKey");
-  if (apiKey) headers["X-API-Key"] = apiKey;
   const telegramToken = getTelegramToken();
   if (telegramToken) {
     headers.Authorization = `Bearer ${telegramToken}`;
@@ -103,16 +138,54 @@ function apiHeaders(json = true) {
   return headers;
 }
 
-function renderJson(data) {
-  output.textContent = JSON.stringify(data, null, 2);
+function escapeHtml(input) {
+  return String(input ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
-function isPublicToken(token) {
-  return PUBLIC_TOKEN_RE.test(String(token || "").trim());
+function highlightJson(obj) {
+  const raw = JSON.stringify(obj, null, 2);
+  const escaped = escapeHtml(raw);
+  return escaped.replace(
+    /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
+    (match) => {
+      if (match.startsWith('"')) {
+        if (match.endsWith(":")) return `<span class="j-key">${match}</span>`;
+        return `<span class="j-str">${match}</span>`;
+      }
+      if (match === "true" || match === "false") return `<span class="j-bool">${match}</span>`;
+      if (match === "null") return `<span class="j-null">${match}</span>`;
+      return `<span class="j-num">${match}</span>`;
+    }
+  );
 }
 
-function tokenLengthMessage() {
-  return `Token phải là ${PUBLIC_TOKEN_LENGTH} ký tự của phiên MB đã lưu.`;
+function setConsoleTab(mode) {
+  const isDocs = mode === "docs";
+  tabOutput.classList.toggle("is-active", !isDocs);
+  tabOutput.setAttribute("aria-selected", String(!isDocs));
+  apiDocsButton.classList.toggle("is-active", isDocs);
+  apiDocsButton.setAttribute("aria-selected", String(isDocs));
+}
+
+function renderJson(data, { isDocs = false } = {}) {
+  if (!isDocs) lastOutputData = data;
+  setConsoleTab(isDocs ? "docs" : "output");
+  output.innerHTML = highlightJson(data);
+  if (responseMetaBadge) {
+    if (isDocs) {
+      responseMetaBadge.textContent = "API DOCS";
+      responseMetaBadge.className = "meta-badge mono ok";
+    } else {
+      const ok = data?.ok !== false;
+      const status = data?._httpStatus ? `HTTP ${data._httpStatus}` : ok ? "OK" : "ERROR";
+      responseMetaBadge.textContent = status;
+      responseMetaBadge.className = `meta-badge mono ${ok ? "ok" : "err"}`;
+    }
+  }
 }
 
 function setBusy(isBusy) {
@@ -146,22 +219,21 @@ async function requestJson(path, options = {}) {
 }
 
 function initials(text) {
-  return String(text || "TG").replace(/^@/, "").slice(0, 2).toUpperCase();
+  return String(text || "AD").replace(/^@/, "").slice(0, 2).toUpperCase();
 }
 
-function escapeHtml(input) {
-  return String(input || "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
-function moneyText(value, currency = "VND") {
-  const raw = String(value ?? "").replace(/[^\d.-]/g, "");
+function moneyText(val, currency = "VND") {
+  const raw = String(val ?? "").replace(/[^\d.-]/g, "");
   const amount = Number(raw);
-  if (!Number.isFinite(amount)) return value ? `${value} ${currency}` : "";
+  if (!Number.isFinite(amount)) return val ? `${val} ${currency}` : "";
   return `${amount.toLocaleString("vi-VN")} ${currency}`;
+}
+
+function formatDateShort(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" });
 }
 
 function accountLabel(account) {
@@ -224,12 +296,12 @@ function createAvatarFallback(text, live = false) {
 
 function createTelegramAvatar(user, displayName) {
   const photoUrl = safePhotoUrl(user?.photoUrl || user?.photo_url);
-  if (!photoUrl) return createAvatarFallback(displayName, Boolean(user));
+  if (!photoUrl) return createAvatarFallback(displayName, true);
 
   const image = document.createElement("img");
   image.className = "telegram-avatar";
   image.src = photoUrl;
-  image.alt = "";
+  image.alt = `Ảnh đại diện ${displayName}`;
   image.loading = "lazy";
   image.referrerPolicy = "no-referrer";
   image.addEventListener("error", () => {
@@ -238,62 +310,94 @@ function createTelegramAvatar(user, displayName) {
   return image;
 }
 
-function renderTelegramUserBox({ title, subtitle, avatar, authenticated = false }) {
-  const text = document.createElement("div");
-  const name = document.createElement("strong");
-  const detail = document.createElement("span");
-  name.textContent = title;
-  detail.textContent = subtitle;
-  text.append(name, detail);
-  telegramUserBox.classList.toggle("is-authenticated", authenticated);
-  telegramUserBox.replaceChildren(avatar, text);
-}
-
-function renderTelegramState() {
-  const logged = Boolean(telegramUser);
-  telegramCardTitle.textContent = logged ? "Tài khoản Telegram" : "Đăng nhập Telegram";
-  telegramStatus.textContent = logged ? "Telegram API đã xác thực" : "Chưa đăng nhập";
-  telegramStatus.classList.toggle("ok", logged);
-  telegramWidgetHost.hidden = logged;
-  logoutTelegramButton.hidden = !logged;
-  checkTelegramButton.hidden = logged;
-  telegramHint.hidden = logged;
-
-  if (!logged) {
-    renderTelegramUserBox({
-      title: "Chưa có phiên Telegram",
-      subtitle: "Đăng nhập bằng Telegram Login Widget để lưu phiên hoạt động.",
-      avatar: createAvatarFallback("TG"),
-    });
-    return;
-  }
-
-  const displayName = [telegramUser.firstName, telegramUser.lastName].filter(Boolean).join(" ")
-    || (telegramUser.username ? `@${telegramUser.username}` : telegramUser.telegramId);
+function renderAdminProfile() {
+  if (!isAuthorizedAdmin(telegramUser)) return;
+  const displayName =
+    [telegramUser.firstName, telegramUser.lastName].filter(Boolean).join(" ") ||
+    (telegramUser.username ? `@${telegramUser.username}` : "Admin");
   const accountLine = [
     telegramUser.username ? `@${telegramUser.username}` : "",
     `ID ${telegramUser.telegramId}`,
-  ].filter(Boolean).join(" · ");
-  renderTelegramUserBox({
-    title: displayName,
-    subtitle: `Telegram API verified · ${accountLine}`,
-    avatar: createTelegramAvatar(telegramUser, displayName),
-    authenticated: true,
-  });
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const meta = document.createElement("div");
+  meta.className = "admin-profile-meta";
+  const nameEl = document.createElement("strong");
+  const subEl = document.createElement("span");
+  nameEl.textContent = displayName;
+  subEl.textContent = accountLine;
+  meta.append(nameEl, subEl);
+  telegramUserBox.replaceChildren(createTelegramAvatar(telegramUser, displayName), meta);
+}
+
+function renderAuthViews() {
+  const unlocked = isAuthorizedAdmin(telegramUser);
+  authGate.hidden = unlocked;
+  adminWorkspace.hidden = !unlocked;
+  if (unlocked) {
+    renderAdminProfile();
+    renderMbbankState();
+    updateKpis();
+  }
+}
+
+function updateKpis() {
+  if (kpiSessionCount) {
+    kpiSessionCount.textContent = String(sessionsCache.length);
+  }
+  if (kpiStorageMode) {
+    kpiStorageMode.textContent = healthInfo.mongo_enabled
+      ? `MongoDB · ${healthInfo.mongo_db || "mbbank_gateway"}`
+      : "Chế độ Stateless (chưa gắn MONGO_URI)";
+  }
+  if (kpiCacheTtl) {
+    const ttl = Number(healthInfo.history_cache_seconds ?? 15);
+    kpiCacheTtl.textContent = `Cache lịch sử ${ttl}s · Không mở free`;
+  }
+
+  const account = sessionAccount(activeMbbankSession);
+  if (kpiActiveAccount && kpiActiveHolder) {
+    if (account.account_no) {
+      kpiActiveAccount.textContent = account.account_no;
+      kpiActiveHolder.textContent = account.account_name || account.alias || "MBBank · Đang hoạt động";
+    } else if (tokenInput.value.trim()) {
+      kpiActiveAccount.textContent = "Token tùy chỉnh";
+      kpiActiveHolder.textContent = "Đang dùng token trực tiếp trong ô truy cập";
+    } else {
+      kpiActiveAccount.textContent = "Chưa chọn";
+      kpiActiveHolder.textContent = "Chọn phiên đã lưu hoặc tạo phiên mới";
+    }
+  }
 }
 
 function renderMbbankState() {
-  const hasSession = Boolean(activeMbbankSession || tokenInput.value.trim());
-  mbCardTitle.textContent = hasSession ? "Phiên MBBank đang dùng" : "Tạo phiên MBBank";
+  const currentToken = tokenInput.value.trim();
+  const hasSession = Boolean(activeMbbankSession || currentToken);
+  mbCardTitle.textContent = "Tạo phiên MBBank mới";
   mbLoginPanel.hidden = hasSession;
   activeSessionBox.hidden = !hasSession;
+  updateKpis();
   if (!hasSession) return;
 
   const account = sessionAccount(activeMbbankSession);
   activeSessionName.textContent = accountLabel(account) || "Token MBBank đang chọn";
   activeSessionMeta.textContent = activeMbbankSession?.session_id
     ? `Session ${activeMbbankSession.session_id}`
-    : "Token đang lưu trong trình duyệt";
+    : "Token phiên Admin đang lưu cục bộ";
+
+  const previewToken = currentToken || activeMbbankSession?.token || "";
+  if (directHistoryPreview) {
+    directHistoryPreview.textContent = previewToken
+      ? `${window.location.origin}/historyapimbb/${previewToken}`
+      : "/historyapimbb/<token>";
+  }
+  if (balanceUrlPreview) {
+    balanceUrlPreview.textContent = previewToken
+      ? `${window.location.origin}/api/balance?token=${previewToken}`
+      : "/api/balance?token=<token>";
+  }
 }
 
 function setActiveMbbankSession(session, token = "") {
@@ -305,24 +409,27 @@ function setActiveMbbankSession(session, token = "") {
   renderMbbankState();
 }
 
-function clearTelegramWidget() {
-  telegramWidgetHost.innerHTML = "";
-}
-
 function renderTelegramWidget() {
-  clearTelegramWidget();
+  telegramWidgetHost.innerHTML = "";
   const ready = Boolean(authConfig.officialLoginReady && authConfig.botUsername);
-  botReadyBadge.textContent = ready ? `@${authConfig.botUsername}` : "Thiếu bot";
+  botReadyBadge.textContent = ready ? `@${authConfig.botUsername}` : "Thiếu cấu hình Bot";
   botReadyBadge.classList.toggle("ok", ready);
 
-  if (telegramUser) {
-    telegramWidgetHost.hidden = true;
+  if (isAuthorizedAdmin(telegramUser)) {
     return;
   }
 
   if (!ready) {
-    telegramWidgetHost.innerHTML = '<div class="empty-widget">Telegram Login Widget chưa sẵn sàng.</div>';
-    telegramHint.textContent = authConfig.botConfigError || "Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_BOT_USERNAME.";
+    telegramWidgetHost.innerHTML = `
+      <div class="empty-widget">
+        Chưa kích hoạt Telegram Login Widget.<br />
+        Cần cấu hình <code>TELEGRAM_BOT_TOKEN</code> trên Vercel và đặt domain bằng <code>/setdomain</code> trên @BotFather.
+      </div>
+    `;
+    setGateAlert(
+      authConfig.botConfigError || "Thiếu TELEGRAM_BOT_TOKEN để xác thực Telegram API.",
+      "warn"
+    );
     return;
   }
 
@@ -331,11 +438,14 @@ function renderTelegramWidget() {
   script.src = "https://telegram.org/js/telegram-widget.js?22";
   script.setAttribute("data-telegram-login", authConfig.botUsername);
   script.setAttribute("data-size", "large");
-  script.setAttribute("data-radius", "8");
+  script.setAttribute("data-radius", "10");
   script.setAttribute("data-request-access", "write");
   script.setAttribute("data-onauth", "onTelegramAuth(user)");
   telegramWidgetHost.appendChild(script);
-  telegramHint.textContent = `Bot @${authConfig.botUsername} đã sẵn sàng. Phiên Telegram sẽ được lưu khi widget trả payload hợp lệ.`;
+  setGateAlert(
+    `Bot @${authConfig.botUsername} đã sẵn sàng. Bấm đăng nhập bằng tài khoản Telegram Admin để mở khóa hệ thống.`,
+    "ok"
+  );
 }
 
 async function loadAuthConfig() {
@@ -345,52 +455,75 @@ async function loadAuthConfig() {
 }
 
 window.onTelegramAuth = async function onTelegramAuth(user) {
-  const data = await requestJson("/api/auth/telegram", { method: "POST", payload: user });
-  if (data?.ok && data?.data?.token) {
+  setGateAlert("Đang xác minh chữ ký Telegram API và quyền Admin...");
+  const data = await requestJson("/api/auth/telegram", {
+    method: "POST",
+    payload: user,
+    render: false,
+  });
+
+  if (data?.ok && data?.data?.token && isAuthorizedAdmin(data?.data?.user)) {
     localStorage.setItem(TELEGRAM_TOKEN_KEY, data.data.token);
     rememberTelegramUser(data.data.user);
-    renderTelegramState();
-    renderTelegramWidget();
+    renderAuthViews();
+    renderJson(data);
+    showToast("Xác thực Admin Telegram API thành công");
     await loadRemoteSessions(false);
+    return;
   }
+
+  clearTelegramSession();
+  renderAuthViews();
+  const message =
+    data?.error?.message || "Truy cập bị từ chối. Chỉ tài khoản Telegram Admin được phép đăng nhập.";
+  setGateAlert(message, "error");
+  showToast(message, "err");
 };
 
-async function checkTelegram(render = true) {
+async function checkTelegram(interactive = true) {
   if (!getTelegramToken()) {
     clearTelegramSession();
-    renderTelegramState();
+    renderAuthViews();
+    if (interactive) {
+      setGateAlert("Chưa có phiên Telegram Admin. Vui lòng đăng nhập qua Telegram Login Widget ở trên.", "warn");
+    }
     return false;
   }
-  if (!telegramUser && cachedTelegramUser() && getTelegramToken()) {
-    rememberTelegramUser(cachedTelegramUser());
-    renderTelegramState();
-  }
-  const data = await requestJson("/api/auth/me", { render, busy: render });
-  if (data?.ok && data?.data?.user?.verified === true) {
+
+  const data = await requestJson("/api/auth/me", { render: false, busy: interactive });
+  if (data?.ok && isAuthorizedAdmin(data?.data?.user)) {
     rememberTelegramUser(data.data.user);
-  } else {
-    const status = Number(data?._httpStatus || 0);
-    const hasCachedSession = Boolean(getTelegramToken() && telegramUser);
-    if (status === 401 || status === 403 || (data?.ok && data?.data?.user?.verified !== true)) {
-      clearTelegramSession();
-      telegramHint.textContent = "Phiên Telegram cũ chưa xác thực bằng Telegram API.";
-    } else if (hasCachedSession) {
-      telegramHint.textContent = "Đang giữ phiên Telegram đã lưu; server sẽ xác minh lại khi kết nối ổn định.";
+    renderAuthViews();
+    if (interactive) {
+      renderJson(data);
+      showToast("Phiên Admin Telegram hợp lệ");
     }
+    return true;
   }
-  renderTelegramState();
-  return Boolean(telegramUser);
+
+  clearTelegramSession();
+  renderAuthViews();
+  renderTelegramWidget();
+  const errMsg = data?.error?.message || "Phiên đã hết hạn hoặc không thuộc tài khoản Admin.";
+  setGateAlert(errMsg, "error");
+  if (interactive) showToast(errMsg, "err");
+  return false;
 }
 
 async function logoutTelegram() {
   if (getTelegramToken()) {
-    await requestJson("/api/auth/logout", { method: "POST", payload: {} });
+    await requestJson("/api/auth/logout", { method: "POST", payload: {}, render: false });
   }
   clearTelegramSession();
   sessionsCache = [];
+  activeMbbankSession = null;
+  tokenInput.value = "";
+  localStorage.removeItem(ACTIVE_TOKEN_KEY);
   refreshSessions();
-  renderTelegramState();
+  renderAuthViews();
   renderTelegramWidget();
+  setGateAlert("Đã đăng xuất khỏi phiên Admin.", "");
+  showToast("Đã đăng xuất phiên Admin");
 }
 
 function tokenPayload() {
@@ -403,22 +536,28 @@ function tokenPayload() {
     account_no: account?.account_no || mbAccountSelect.value,
     ttl_days: numberValue("ttlDays", 30),
     timeout: numberValue("timeout", 25),
-    retry_times: numberValue("retryTimes", 6),
+    retry_times: numberValue("retryTimes", 3),
     save: true,
   };
 }
 
 async function checkMbbankAccounts() {
+  if (!isAuthorizedAdmin(telegramUser)) {
+    showToast("Cần đăng nhập Telegram Admin trước", "err");
+    return;
+  }
   const payload = {
     mode: "real",
     bank: value("bank") || "MB",
     username: value("username"),
     password: value("password"),
     timeout: numberValue("timeout", 25),
-    retry_times: numberValue("retryTimes", 6),
+    retry_times: numberValue("retryTimes", 3),
   };
   if (!payload.username || !payload.password) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: "Nhập username và mật khẩu MB trước." } });
+    const err = { ok: false, error: { type: "ValidationError", message: "Nhập tên đăng nhập và mật khẩu MB trước." } };
+    renderJson(err);
+    showToast("Nhập tên đăng nhập và mật khẩu MB trước", "err");
     return;
   }
   const data = await requestJson("/api/accounts", { method: "POST", payload });
@@ -426,16 +565,21 @@ async function checkMbbankAccounts() {
   renderAccountOptions(accounts);
   if (accounts.length) {
     mbAccountSelect.focus();
+    showToast(`Tìm thấy ${accounts.length} tài khoản MBBank`);
+  } else {
+    showToast(data?.error?.message || "Không lấy được danh sách tài khoản MB", "err");
   }
 }
 
 async function createMbbankToken() {
-  if (!telegramUser?.verified) {
-    renderJson({ ok: false, error: { type: "Unauthorized", message: "Đăng nhập Telegram API trước khi lưu phiên MBBank." } });
+  if (!isAuthorizedAdmin(telegramUser)) {
+    showToast("Cần đăng nhập Telegram Admin trước", "err");
     return;
   }
   if (!selectedAccount()) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: "Bấm Kiểm tra tài khoản và chọn một tài khoản MB trước." } });
+    const err = { ok: false, error: { type: "ValidationError", message: "Bấm Kiểm tra TK và chọn một tài khoản MB trước." } };
+    renderJson(err);
+    showToast("Hãy chọn một tài khoản MB trước", "err");
     return;
   }
   const data = await requestJson("/api/session", { method: "POST", payload: tokenPayload() });
@@ -444,7 +588,10 @@ async function createMbbankToken() {
     const savedSession = data?.data?.saved_session || { token, session: data?.data?.session };
     setActiveMbbankSession(savedSession, token);
     document.querySelector("#password").value = "";
+    showToast("Đã tạo và lưu phiên MBBank mới");
     await loadRemoteSessions(false);
+  } else {
+    showToast(data?.error?.message || "Không tạo được phiên MBBank", "err");
   }
 }
 
@@ -459,8 +606,9 @@ function refreshSessions() {
   sessionTableBody.innerHTML = "";
 
   if (!sessionsCache.length) {
-    sessionButtons.innerHTML = "<span>Chưa có phiên</span>";
-    sessionTableBody.innerHTML = '<tr><td colspan="4">Chưa có phiên</td></tr>';
+    sessionButtons.innerHTML = '<div class="empty-inline">Chưa có phiên nào được lưu trên MongoDB.</div>';
+    sessionTableBody.innerHTML = '<tr><td colspan="5" class="empty-cell">Chưa có phiên MBBank nào trong hệ thống.</td></tr>';
+    updateKpis();
     return;
   }
 
@@ -483,21 +631,30 @@ function refreshSessions() {
     sessionButtons.appendChild(button);
 
     const row = document.createElement("tr");
+    row.className = "is-clickable";
+    row.dataset.sessionId = item.session_id;
     row.innerHTML = `
-      <td>${escapeHtml(item.bank || "MB")}</td>
-      <td>${escapeHtml(account.account_no || item.username_masked || "")}</td>
-      <td><span class="mode-chip">active</span></td>
-      <td>${escapeHtml(item.expires_at || "")}</td>
+      <td><span class="mini-tag">${escapeHtml(item.bank || "MB")}</span></td>
+      <td class="mono">${escapeHtml(account.account_no || item.username_masked || "—")}</td>
+      <td>${escapeHtml(account.account_name || account.alias || "—")}</td>
+      <td><span class="mode-chip">Active</span></td>
+      <td class="mono">${escapeHtml(formatDateShort(item.expires_at))}</td>
     `;
+    row.addEventListener("click", () => selectSavedSession(item));
     sessionTableBody.appendChild(row);
   });
+
   highlightActiveSessionButton();
+  updateKpis();
 }
 
 function highlightActiveSessionButton() {
   const activeId = activeMbbankSession?.session_id || savedSessions.value;
   sessionButtons.querySelectorAll(".session-token-button").forEach((button) => {
     button.classList.toggle("is-active", Boolean(activeId && button.dataset.sessionId === activeId));
+  });
+  sessionTableBody.querySelectorAll("tr[data-session-id]").forEach((row) => {
+    row.classList.toggle("is-selected", Boolean(activeId && row.dataset.sessionId === activeId));
   });
 }
 
@@ -511,16 +668,18 @@ function selectSavedSession(item) {
     data: {
       session: item,
       endpoints: {
-        balance: "/api/balance?token=<token>",
-        history_20: "/historyapimbb/<token>",
-        history_20_api: "/api/transaction-history?limit=20&token=<token>",
+        balance: `${window.location.origin}/api/balance?token=${item.token}`,
+        history_20: `${window.location.origin}/historyapimbb/${item.token}`,
+        history_20_api: `${window.location.origin}/api/transaction-history?limit=20&token=${item.token}`,
       },
     },
   });
   highlightActiveSessionButton();
+  showToast(`Đã chọn tài khoản ${sessionAccount(item).account_no || item.session_id}`);
 }
 
 async function loadRemoteSessions(render = true) {
+  if (!isAuthorizedAdmin(telegramUser)) return null;
   const data = await requestJson("/api/sessions", { render, busy: render });
   if (data?.ok && Array.isArray(data?.data?.sessions)) {
     sessionsCache = data.data.sessions;
@@ -539,19 +698,25 @@ async function loadRemoteSessions(render = true) {
 }
 
 async function revokeSession() {
-  const sessionId = savedSessions.value;
+  const sessionId = activeMbbankSession?.session_id || savedSessions.value;
   if (!sessionId) {
     renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa chọn phiên để thu hồi." } });
+    showToast("Chọn một phiên trong danh sách trước", "err");
     return;
   }
-  await requestJson("/api/session/revoke", { method: "POST", payload: { session_id: sessionId } });
-  if (activeMbbankSession?.session_id === sessionId) {
-    activeMbbankSession = null;
-    tokenInput.value = "";
-    localStorage.removeItem(ACTIVE_TOKEN_KEY);
+  const data = await requestJson("/api/session/revoke", { method: "POST", payload: { session_id: sessionId } });
+  if (data?.ok) {
+    if (activeMbbankSession?.session_id === sessionId) {
+      activeMbbankSession = null;
+      tokenInput.value = "";
+      localStorage.removeItem(ACTIVE_TOKEN_KEY);
+    }
+    showToast(`Đã thu hồi phiên ${sessionId}`);
+    await loadRemoteSessions(false);
+    renderMbbankState();
+  } else {
+    showToast(data?.error?.message || "Không thu hồi được phiên", "err");
   }
-  await loadRemoteSessions(false);
-  renderMbbankState();
 }
 
 function activeToken() {
@@ -561,11 +726,16 @@ function activeToken() {
 function checkedActionToken() {
   const token = activeToken();
   if (!token) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa chọn token MBBank." } });
+    renderJson({ ok: false, error: { type: "ValidationError", message: "Chưa có token MBBank." } });
+    showToast("Chưa chọn token MBBank", "err");
     return "";
   }
-  if (!isPublicToken(token)) {
-    renderJson({ ok: false, error: { type: "ValidationError", message: tokenLengthMessage() } });
+  if (!isValidTokenFormat(token)) {
+    renderJson({
+      ok: false,
+      error: { type: "ValidationError", message: "Định dạng token MBBank không hợp lệ." },
+    });
+    showToast("Định dạng token không hợp lệ", "err");
     return "";
   }
   const matched = sessionsCache.find((session) => session.token === token);
@@ -574,12 +744,14 @@ function checkedActionToken() {
     savedSessions.value = matched.session_id;
     renderMbbankState();
     highlightActiveSessionButton();
-  } else if (activeMbbankSession?.token && activeMbbankSession.token !== token) {
-    activeMbbankSession = null;
-    renderMbbankState();
-    highlightActiveSessionButton();
   }
   return token;
+}
+
+async function checkSessionInfo() {
+  const token = checkedActionToken();
+  if (!token) return;
+  await requestJson(`/api/session/info?token=${encodeURIComponent(token)}`);
 }
 
 async function checkBalance() {
@@ -594,10 +766,32 @@ async function checkTransactionHistory() {
   await requestJson(`/historyapimbb/${encodeURIComponent(token)}`);
 }
 
+async function copyText(text, successMsg) {
+  if (!text) {
+    showToast("Không có nội dung để copy", "err");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg);
+  } catch {
+    showToast("Trình duyệt chặn clipboard", "err");
+  }
+}
+
 async function loadHealth() {
   const data = await requestJson("/api/health", { render: false, busy: false });
-  healthStatus.textContent = data?.ok ? "API online" : "Lỗi health";
-  healthStatus.classList.toggle("ok", Boolean(data?.ok));
+  healthInfo = data?.data || {};
+  const isOk = Boolean(data?.ok);
+  if (healthStatus) {
+    healthStatus.innerHTML = `<span class="dot"></span>${isOk ? "API Online" : "Lỗi kết nối"}`;
+    healthStatus.classList.toggle("ok", isOk);
+  }
+  if (gateHealthBadge) {
+    gateHealthBadge.textContent = isOk ? "API Online" : "API Offline";
+    gateHealthBadge.classList.toggle("ok", isOk);
+  }
+  updateKpis();
 }
 
 function buildApiDocs() {
@@ -605,205 +799,62 @@ function buildApiDocs() {
   const token = activeToken() || SAMPLE_PUBLIC_TOKEN;
   const withToken = (path) => `${baseUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
   const historyDirectUrl = `${baseUrl}/historyapimbb/${encodeURIComponent(token)}`;
-  const historyRefreshUrl = `${historyDirectUrl}?refresh=1`;
-  const historyCompactUrl = `${historyDirectUrl}?compact=1`;
-  const historySample = {
-    totalRows: "23",
-    maxAcentrysmo: "15400380592",
-    transactionInfos: [
-      {
-        id: "15200528490",
-        arrangementId: "043208795,VND-1719225343588-f60598f689b4727410b23271dcf70b811f86b1d47ab4dfd3ebe15caf0214ebd2",
-        reference: "000ZP03XX41626664",
-        xref: "0002416188729436",
-        description: "GIAO DICH THE 3705 TAI APPLE.COM/BILLITUNES.COMIE",
-        category: "transaction_CategoryCardSpend",
-        bookingDate: "2024-06-09",
-        valueDate: "2024-06-10",
-        amount: "260000",
-        currency: "VND",
-        creditDebitIndicator: "DBIT",
-        runningBalance: "63000",
-        ofsAcctNo: "00000036023",
-        ofsAcctName: "NOSTRO-VCB-THANH TOAN VISA",
-        creditorBankNameVn: "Ngân hàng Thương mại Cổ phần Tiên Phong",
-        creditorBankNameEn: "Tien Phong Commercial Joint Stock Bank",
-      },
-      {
-        id: "15200522600",
-        arrangementId: "00005308795,VND-1719225343588-f60598f689b4727410b23271dcf70b811f86b1d47ab4dfd3ebe15caf0214ebd2",
-        reference: "661V602241626017",
-        xref: "PGN0001146543592",
-        description: "chuyen khoan-090624-11:10:16 906455",
-        category: "transaction_CategoryMoneyIn",
-        bookingDate: "2024-06-09",
-        valueDate: "2024-06-10",
-        amount: "300000",
-        currency: "VND",
-        creditDebitIndicator: "CRDT",
-        runningBalance: "323000",
-        ofsAcctNo: "16467921",
-        creditorBankNameVn: "Ngân hàng Á Châu",
-        creditorBankNameEn: "Asia Commercial Bank",
-      },
-    ],
-  };
   return {
     ok: true,
     action: "api.docs",
-    title: "Tài liệu API",
-    active_bank: "MBBANK",
+    access_policy: "ADMIN_ONLY_TELEGRAM_API",
+    free_access: false,
     base_url: baseUrl,
     token: {
-      format: `${PUBLIC_TOKEN_LENGTH} ký tự`,
       current: token,
-      note: "Token là token công khai của từng phiên MB đã lưu. Mỗi token gắn với đúng một tài khoản MB đã chọn.",
-    },
-    polling: {
-      enabled: false,
-      note: "Web không tự check mỗi 5 giây. API chỉ chạy khi bạn bấm nút hoặc gọi link có token hợp lệ.",
-    },
-    history_cache: {
-      enabled: true,
-      default_seconds: 15,
-      env: "MBBANK_HISTORY_CACHE_SECONDS",
-      note: "Endpoint /historyapimbb/<token> mặc định trả JSON dạng dọc dễ đọc và vẫn dùng cache MongoDB. Thêm ?compact=1 nếu muốn JSON một dòng để máy đọc nhanh hơn, hoặc ?refresh=1 để lấy mới từ MB.",
+      note: "Chỉ Admin Telegram được ủy quyền mới tạo được token sau khi xác thực qua Telegram Login API.",
     },
     endpoints: {
-      health: {
-        method: "GET",
-        url: `${baseUrl}/api/health`,
-        token_required: false,
-        sample_response: { ok: true, action: "health", data: { service: "MBBank API Token Gateway" } },
-      },
-      accounts: {
+      auth_telegram: {
         method: "POST",
-        url: `${baseUrl}/api/accounts`,
-        token_required: false,
-        body: {
-          mode: "real",
-          bank: "MB",
-          username: "TEN_DANG_NHAP_MB",
-          password: "MAT_KHAU_MB",
-          timeout: 25,
-          retry_times: 6,
-        },
-        sample_response: {
-          ok: true,
-          action: "accounts",
-          data: {
-            accounts: [
-              { account_no: "0123456789", account_name: "NGUYEN VAN A", currency: "VND", balance: "12500000" },
-            ],
-          },
-        },
+        url: `${baseUrl}/api/auth/telegram`,
+        note: "Chỉ nhận payload có chữ ký HMAC-SHA256 hợp lệ từ Telegram Login API và đúng tài khoản Admin.",
+      },
+      sessions: {
+        method: "GET",
+        url: `${baseUrl}/api/sessions`,
+        headers: { Authorization: "Bearer <admin_telegram_session>" },
       },
       create_session: {
         method: "POST",
         url: `${baseUrl}/api/session`,
-        token_required: false,
-        auth_required: "Telegram session",
-        headers: { Authorization: "Bearer <telegram_session>", "X-Telegram-Session": "<telegram_session>" },
-        body: {
-          mode: "real",
-          bank: "MB",
-          username: "TEN_DANG_NHAP_MB",
-          password: "MAT_KHAU_MB",
-          account_no: "0123456789",
-          ttl_days: 30,
-          timeout: 25,
-          retry_times: 6,
-        },
-        sample_response: {
-          ok: true,
-          action: "session.create",
-          data: {
-            token: SAMPLE_PUBLIC_TOKEN,
-            token_type: "MBBANK_PUBLIC_TOKEN",
-            token_length: PUBLIC_TOKEN_LENGTH,
-            session: { bank: "MB", account_no: "0123456789", account_name: "NGUYEN VAN A" },
-          },
-        },
-      },
-      session_info: {
-        method: "GET",
-        url: withToken("/api/session/info"),
-        token_required: true,
-        sample_response: { ok: true, action: "session.info", data: { bank: "MB", account_no: "0123456789" } },
+        headers: { Authorization: "Bearer <admin_telegram_session>" },
       },
       balance: {
         method: "GET",
         url: withToken("/api/balance"),
-        token_required: true,
-        sample_response: {
-          ok: true,
-          action: "balance",
-          data: { selectedAccount: { account_no: "0123456789", balance: "12500000", currency: "VND" } },
-        },
       },
       transaction_history_20: {
         method: "GET",
-        title: "Lịch sử 20 giao dịch gần nhất",
         url: historyDirectUrl,
-        display: `GET ${historyDirectUrl}`,
-        refresh_url: historyRefreshUrl,
-        refresh_display: `GET ${historyRefreshUrl}`,
-        compact_url: historyCompactUrl,
-        compact_display: `GET ${historyCompactUrl}`,
-        token_required: true,
-        note: "Endpoint này trả thẳng JSON lịch sử theo format transactionInfos, không bọc ok/data. Mặc định JSON xuống dòng dễ đọc; thêm ?compact=1 nếu muốn một dòng.",
-        sample_response: historySample,
+        refresh_url: `${historyDirectUrl}?refresh=1`,
+        compact_url: `${historyDirectUrl}?compact=1`,
       },
-      transaction_history_20_api: {
+      transaction_history_api: {
         method: "GET",
         url: withToken("/api/transaction-history?limit=20"),
-        token_required: true,
-        note: "Endpoint API chuẩn vẫn bọc response trong ok/data/meta, nhưng data có cùng format với transactionInfos.",
-        sample_response: {
-          ok: true,
-          action: "transaction_history",
-          data: historySample,
-        },
       },
-      userinfo: {
-        method: "GET",
-        url: withToken("/api/userinfo"),
-        token_required: true,
-      },
-      cards: {
-        method: "GET",
-        url: withToken("/api/cards"),
-        token_required: true,
-      },
-      savings: {
-        method: "GET",
-        url: withToken("/api/savings"),
-        token_required: true,
-      },
-      loans: {
-        method: "GET",
-        url: withToken("/api/loans"),
-        token_required: true,
-      },
-    },
-    headers: {
-      optional_api_key: "X-API-Key: <MBBANK_WEB_API_KEY nếu server bật>",
-      token_header_alternative: `X-MBBank-Token: <token ${PUBLIC_TOKEN_LENGTH} ký tự>`,
     },
   };
 }
 
+// Event wiring
 checkTelegramButton.addEventListener("click", () => checkTelegram(true));
 logoutTelegramButton.addEventListener("click", logoutTelegram);
 document.querySelector("#checkAccounts").addEventListener("click", checkMbbankAccounts);
 document.querySelector("#createToken").addEventListener("click", createMbbankToken);
-document.querySelector("#sessionInfo").addEventListener("click", async () => {
-  const token = checkedActionToken();
-  if (!token) return;
-  await requestJson(`/api/session/info?token=${encodeURIComponent(token)}`);
-});
+document.querySelector("#sessionInfo").addEventListener("click", checkSessionInfo);
 document.querySelector("#checkBalance").addEventListener("click", checkBalance);
 document.querySelector("#checkHistory").addEventListener("click", checkTransactionHistory);
+document.querySelector("#quickInfoBtn").addEventListener("click", checkSessionInfo);
+document.querySelector("#quickBalanceBtn").addEventListener("click", checkBalance);
+document.querySelector("#quickHistoryBtn").addEventListener("click", checkTransactionHistory);
+
 document.querySelector("#newMbbankSession").addEventListener("click", () => {
   activeMbbankSession = null;
   tokenInput.value = "";
@@ -811,22 +862,45 @@ document.querySelector("#newMbbankSession").addEventListener("click", () => {
   renderMbbankState();
   highlightActiveSessionButton();
 });
-document.querySelector("#copyToken").addEventListener("click", async () => navigator.clipboard.writeText(tokenInput.value.trim()));
-document.querySelector("#loadSessions").addEventListener("click", () => loadRemoteSessions(true));
-document.querySelector("#revokeSession").addEventListener("click", revokeSession);
-document.querySelector("#apiDocs").addEventListener("click", () => renderJson(buildApiDocs()));
-document.querySelector("#copyJson").addEventListener("click", async () => navigator.clipboard.writeText(output.textContent));
 
-savedSessions.addEventListener("change", () => {
-  const item = sessionsCache.find((session) => session.session_id === savedSessions.value);
-  if (item?.token) selectSavedSession(item);
+document.querySelector("#copyToken").addEventListener("click", () =>
+  copyText(activeToken(), "Đã copy token MBBank")
+);
+document.querySelector("#copyHistoryUrl").addEventListener("click", () => {
+  const token = activeToken();
+  copyText(token ? `${window.location.origin}/historyapimbb/${token}` : "", "Đã copy link lịch sử 20 GD");
+});
+document.querySelector("#copyBalanceUrl").addEventListener("click", () => {
+  const token = activeToken();
+  copyText(token ? `${window.location.origin}/api/balance?token=${token}` : "", "Đã copy link số dư");
 });
 
-apiKeyInput.addEventListener("input", () => localStorage.setItem(API_KEY, value("apiKey")));
+document.querySelector("#loadSessions").addEventListener("click", () => loadRemoteSessions(true));
+document.querySelector("#revokeSession").addEventListener("click", revokeSession);
+
+tabOutput.addEventListener("click", () => renderJson(lastOutputData, { isDocs: false }));
+apiDocsButton.addEventListener("click", () => renderJson(buildApiDocs(), { isDocs: true }));
+document.querySelector("#copyJson").addEventListener("click", () =>
+  copyText(output.textContent, "Đã copy JSON")
+);
+
+document.querySelector("#togglePassword").addEventListener("click", (event) => {
+  const input = document.querySelector("#password");
+  const isSecret = input.type === "password";
+  input.type = isSecret ? "text" : "password";
+  event.currentTarget.textContent = isSecret ? "Ẩn" : "Hiện";
+});
+
+tokenInput.value = localStorage.getItem(ACTIVE_TOKEN_KEY) || "";
+if (tokenInput.value && !isValidTokenFormat(tokenInput.value.trim())) {
+  tokenInput.value = "";
+  localStorage.removeItem(ACTIVE_TOKEN_KEY);
+}
+
 tokenInput.addEventListener("input", () => {
   const token = tokenInput.value.trim();
   tokenInput.value = token;
-  if (token && isPublicToken(token)) {
+  if (token && isValidTokenFormat(token)) {
     localStorage.setItem(ACTIVE_TOKEN_KEY, token);
     const matched = sessionsCache.find((session) => session.token === token);
     activeMbbankSession = matched || null;
@@ -837,18 +911,20 @@ tokenInput.addEventListener("input", () => {
     localStorage.removeItem(ACTIVE_TOKEN_KEY);
   }
 });
+
 ["username", "password"].forEach((id) => {
-  document.querySelector(`#${id}`).addEventListener("input", () => renderAccountOptions([], "Bấm kiểm tra tài khoản trước"));
+  document
+    .querySelector(`#${id}`)
+    .addEventListener("input", () => renderAccountOptions([], "Bấm Kiểm tra tài khoản trước"));
 });
 
-if (getTelegramToken()) {
-  telegramUser = cachedTelegramUser();
-}
-renderTelegramState();
+// Boot sequence: stay strictly locked until server confirms verified Admin Telegram session
+renderAuthViews();
 refreshSessions();
-renderMbbankState();
 loadHealth();
 loadAuthConfig();
 checkTelegram(false).then((ok) => {
-  if (ok) loadRemoteSessions(false);
+  if (ok) {
+    loadRemoteSessions(false);
+  }
 });
