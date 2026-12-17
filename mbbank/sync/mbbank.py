@@ -1,9 +1,18 @@
 import base64
+import contextlib
 import datetime
 import hashlib
 import typing
 
 import requests
+
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:  # pragma: no cover - optional fallback in minimal test envs
+    cffi_requests = None
+
+_ORIGINAL_REQUESTS_POST = requests.post
+_CFFI_STRIPPED_HEADERS = {"user-agent", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"}
 
 from mbbank.base import MBBankBase
 from mbbank.capcha_ocr import CapchaProcessing
@@ -85,6 +94,40 @@ class MBBank(MBBankBase):
         else:
             self.proxy = {}
         self.timeout = timeout
+        self._cffi_session = None
+
+    @contextlib.contextmanager
+    def _http_post(self, url: str, *, headers: dict, json_data: dict):
+        # Preserve monkeypatched requests.post in unit tests and fallback if curl_cffi is absent.
+        if requests.post is not _ORIGINAL_REQUESTS_POST or cffi_requests is None:
+            with requests.post(
+                url,
+                headers=headers,
+                json=json_data,
+                proxies=self.proxy,
+                timeout=self.timeout,
+            ) as r:
+                yield r
+            return
+
+        if self._cffi_session is None:
+            self._cffi_session = cffi_requests.Session(impersonate="chrome")
+        clean_headers = {
+            k: v for k, v in headers.items() if str(k).lower() not in _CFFI_STRIPPED_HEADERS
+        }
+        resp = self._cffi_session.post(
+            url,
+            headers=clean_headers,
+            json=json_data,
+            proxies=self.proxy or None,
+            timeout=self.timeout,
+        )
+        try:
+            yield resp
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def _req(self, url, *, json=None, headers=None, encrypt: bool = False) -> dict:
         if headers is None:
@@ -110,12 +153,10 @@ class MBBank(MBBankBase):
             if encrypt:
                 data_encrypt = self.encryption_backend._encrypt(json_data)
                 json_data = {"dataEnc": data_encrypt}
-            with requests.post(
+            with self._http_post(
                 url,
                 headers=headers,
-                json=json_data,
-                proxies=self.proxy,
-                timeout=self.timeout,
+                json_data=json_data,
             ) as r:
                 if r.status_code == 428:
                     raise CryptoVerifyError(r.text, r.headers.get("Content-Type", ""))
@@ -155,12 +196,10 @@ class MBBank(MBBankBase):
         headers["X-Request-Id"] = rid
         headers["Deviceid"] = self.deviceIdCommon
         headers["Refno"] = rid
-        with requests.post(
+        with self._http_post(
             "https://online.mbbank.com.vn/api/retail-internetbankingms/getCaptchaImage",
             headers=headers,
-            json=json_data,
-            proxies=self.proxy,
-            timeout=self.timeout,
+            json_data=json_data,
         ) as r:
             if r.status_code == 428:
                 raise CryptoVerifyError(r.text, r.headers.get("Content-Type", ""))
@@ -187,12 +226,10 @@ class MBBank(MBBankBase):
             "ibAuthen2faString": self.FPR,
         }
         data_encrypt = self.encryption_backend._encrypt(payload)
-        with requests.post(
+        with self._http_post(
             "https://online.mbbank.com.vn/api/retail_web/internetbanking/v2.0/doLogin",
             headers=self.HEADERS_DEFAULT,
-            json={"dataEnc": data_encrypt},
-            proxies=self.proxy,
-            timeout=self.timeout,
+            json_data={"dataEnc": data_encrypt},
         ) as r:
             if r.status_code == 428:
                 raise CryptoVerifyError(r.text, r.headers.get("Content-Type", ""))

@@ -31,6 +31,19 @@ from cryptography.fernet import Fernet, InvalidToken
 from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.errors import PyMongoError
 
+try:
+    from curl_cffi import requests as cffi_requests
+    _CFFI_TIMEOUT_EXC: tuple[type[BaseException], ...] = (
+        cffi_requests.exceptions.Timeout,
+        cffi_requests.exceptions.ReadTimeout,
+        cffi_requests.exceptions.ConnectTimeout,
+    )
+    _CFFI_REQUEST_EXC: tuple[type[BaseException], ...] = (cffi_requests.exceptions.RequestException,)
+except Exception:
+    cffi_requests = None
+    _CFFI_TIMEOUT_EXC = ()
+    _CFFI_REQUEST_EXC = ()
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 WEB_DIR = Path(__file__).resolve().parent
 
@@ -257,23 +270,39 @@ def configured_mbbank_proxy(body: dict[str, Any] | None = None) -> str:
     ).strip()
 
 
-def probe_mbbank_connectivity(proxy: str = "", timeout: float = 8.0) -> dict[str, Any]:
+def probe_mbbank_connectivity(proxy: str = "", timeout: float = 10.0) -> dict[str, Any]:
     target_proxy = proxy or configured_mbbank_proxy()
     proxies = {"http": target_proxy, "https": target_proxy} if target_proxy else None
     rid = f"probe-{int(time.time())}"
-    headers = dict(mbbank.MBBank.HEADERS_DEFAULT)
+    headers = {
+        k: v
+        for k, v in mbbank.MBBank.HEADERS_DEFAULT.items()
+        if str(k).lower() not in {"user-agent", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"}
+    }
     headers["X-Request-Id"] = rid
     headers["Deviceid"] = f"abi2jojr-mbib-0000-0000-{int(time.time())}"
     headers["Refno"] = rid
+    payload = {"sessionId": "", "refNo": rid, "deviceIdCommon": headers["Deviceid"]}
+    http_client = "curl_cffi:chrome" if cffi_requests is not None else "requests"
     started = time.monotonic()
     try:
-        resp = requests.post(
-            "https://online.mbbank.com.vn/api/retail-internetbankingms/getCaptchaImage",
-            headers=headers,
-            json={"sessionId": "", "refNo": rid, "deviceIdCommon": headers["Deviceid"]},
-            proxies=proxies,
-            timeout=(min(5.0, timeout), timeout),
-        )
+        if cffi_requests is not None:
+            resp = cffi_requests.post(
+                "https://online.mbbank.com.vn/api/retail-internetbankingms/getCaptchaImage",
+                impersonate="chrome",
+                headers=headers,
+                json=payload,
+                proxies=proxies,
+                timeout=timeout,
+            )
+        else:
+            resp = requests.post(
+                "https://online.mbbank.com.vn/api/retail-internetbankingms/getCaptchaImage",
+                headers=mbbank.MBBank.HEADERS_DEFAULT,
+                json=payload,
+                proxies=proxies,
+                timeout=(min(5.0, timeout), timeout),
+            )
         elapsed_ms = round((time.monotonic() - started) * 1000)
         has_captcha = False
         try:
@@ -285,6 +314,8 @@ def probe_mbbank_connectivity(proxy: str = "", timeout: float = 8.0) -> dict[str
             "reachable": resp.status_code == 200 and has_captcha,
             "http_status": resp.status_code,
             "has_captcha": has_captcha,
+            "http_client": http_client,
+            "http_version": getattr(resp, "http_version", None),
             "elapsed_ms": elapsed_ms,
             "vercel_region": os.environ.get("VERCEL_REGION") or "local",
             "proxy_configured": bool(target_proxy),
@@ -295,6 +326,7 @@ def probe_mbbank_connectivity(proxy: str = "", timeout: float = 8.0) -> dict[str
             "reachable": False,
             "http_status": None,
             "has_captcha": False,
+            "http_client": http_client,
             "elapsed_ms": elapsed_ms,
             "vercel_region": os.environ.get("VERCEL_REGION") or "local",
             "proxy_configured": bool(target_proxy),
@@ -2625,7 +2657,7 @@ def classify_error(exc: Exception) -> tuple[int, dict[str, Any]]:
         }
     if isinstance(exc, (CapchaError, BankNotFoundError, MBBankError)):
         return HTTPStatus.BAD_GATEWAY, {"type": exc.__class__.__name__, "message": str(exc)}
-    if isinstance(exc, requests.exceptions.Timeout):
+    if isinstance(exc, (requests.exceptions.Timeout,) + _CFFI_TIMEOUT_EXC):
         region = os.environ.get("VERCEL_REGION") or "local"
         proxy_set = bool(configured_mbbank_proxy())
         return HTTPStatus.GATEWAY_TIMEOUT, {
@@ -2633,17 +2665,18 @@ def classify_error(exc: Exception) -> tuple[int, dict[str, Any]]:
             "message": str(exc),
             "message_vi": (
                 f"Ket noi toi online.mbbank.com.vn bi qua thoi gian (region={region}, proxy={'on' if proxy_set else 'off'}). "
-                "MBBank thuong chan/treo IP cloud datacenter nuoc ngoai. Hay dat bien moi truong MBBANK_PROXY bang proxy IP Viet Nam "
-                "(vi du http://user:pass@ip:port) hoac nhap Proxy VN trong form."
+                "Akamai/MBBank dang chan IP cloud datacenter. Hay nhap Proxy IP Viet Nam trong form hoac dat env MBBANK_PROXY tren Vercel."
             ),
+            "http_client": "curl_cffi:chrome" if cffi_requests is not None else "requests",
             "vercel_region": region,
             "proxy_configured": proxy_set,
         }
-    if isinstance(exc, requests.exceptions.RequestException):
+    if isinstance(exc, (requests.exceptions.RequestException,) + _CFFI_REQUEST_EXC):
         return HTTPStatus.BAD_GATEWAY, {
             "type": exc.__class__.__name__,
             "message": str(exc),
             "message_vi": "Loi mang khi ket noi toi MBBank. Kiem tra lai MBBANK_PROXY hoac thu lai sau.",
+            "http_client": "curl_cffi:chrome" if cffi_requests is not None else "requests",
             "vercel_region": os.environ.get("VERCEL_REGION") or "local",
             "proxy_configured": bool(configured_mbbank_proxy()),
         }
@@ -2923,6 +2956,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "mongo_enabled": mongo_enabled(),
                         "mongo_db": configured_mongo_db_name() if mongo_enabled() else None,
                         "vercel_region": os.environ.get("VERCEL_REGION") or "local",
+                        "mbbank_http_client": "curl_cffi:chrome" if cffi_requests is not None else "requests",
                         "mbbank_proxy_configured": bool(configured_mbbank_proxy()),
                         "history_cache_seconds": configured_history_cache_seconds(),
                         "telegram_auth": {

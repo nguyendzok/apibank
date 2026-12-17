@@ -848,9 +848,22 @@ function buildApiDocs() {
   };
 }
 
+async function pingMbbank() {
+  if (!isAuthorizedAdmin(telegramUser)) return;
+  const proxy = value("mbProxy");
+  const qs = proxy ? `?proxy=${encodeURIComponent(proxy)}` : "";
+  const data = await requestJson(`/api/mbbank/ping${qs}`);
+  if (data?.ok) {
+    showToast(`Kết nối MBBank OK (${data?.data?.elapsed_ms ?? "?"}ms · ${data?.data?.http_client || "http"})`);
+  } else {
+    showToast(data?.data?.error_message || data?.error?.message_vi || "Không kết nối được tới MBBank", "err");
+  }
+}
+
 // Event wiring
 checkTelegramButton.addEventListener("click", () => checkTelegram(true));
 logoutTelegramButton.addEventListener("click", logoutTelegram);
+document.querySelector("#pingMbbank")?.addEventListener("click", pingMbbank);
 document.querySelector("#checkAccounts").addEventListener("click", checkMbbankAccounts);
 document.querySelector("#createToken").addEventListener("click", createMbbankToken);
 document.querySelector("#sessionInfo").addEventListener("click", checkSessionInfo);

@@ -8,3 +8,4 @@ qrcode[pil]==8.2
 pymongo==4.17.0
 dnspython==2.8.0
 requests==2.34.2
+curl-cffi==0.17.1
