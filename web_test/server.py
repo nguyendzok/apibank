@@ -246,6 +246,63 @@ def configured_history_cache_seconds() -> int:
     return max(0, min(300, value))
 
 
+def configured_mbbank_proxy(body: dict[str, Any] | None = None) -> str:
+    if isinstance(body, dict):
+        from_body = str(body.get("proxy") or "").strip()
+        if from_body:
+            return from_body
+    return (
+        os.environ.get("MBBANK_PROXY", "")
+        or os.environ.get("MBBANK_HTTPS_PROXY", "")
+    ).strip()
+
+
+def probe_mbbank_connectivity(proxy: str = "", timeout: float = 8.0) -> dict[str, Any]:
+    target_proxy = proxy or configured_mbbank_proxy()
+    proxies = {"http": target_proxy, "https": target_proxy} if target_proxy else None
+    rid = f"probe-{int(time.time())}"
+    headers = dict(mbbank.MBBank.HEADERS_DEFAULT)
+    headers["X-Request-Id"] = rid
+    headers["Deviceid"] = f"abi2jojr-mbib-0000-0000-{int(time.time())}"
+    headers["Refno"] = rid
+    started = time.monotonic()
+    try:
+        resp = requests.post(
+            "https://online.mbbank.com.vn/api/retail-internetbankingms/getCaptchaImage",
+            headers=headers,
+            json={"sessionId": "", "refNo": rid, "deviceIdCommon": headers["Deviceid"]},
+            proxies=proxies,
+            timeout=(min(5.0, timeout), timeout),
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        has_captcha = False
+        try:
+            body_json = resp.json()
+            has_captcha = bool(body_json.get("imageString"))
+        except Exception:
+            pass
+        return {
+            "reachable": resp.status_code == 200 and has_captcha,
+            "http_status": resp.status_code,
+            "has_captcha": has_captcha,
+            "elapsed_ms": elapsed_ms,
+            "vercel_region": os.environ.get("VERCEL_REGION") or "local",
+            "proxy_configured": bool(target_proxy),
+        }
+    except Exception as exc:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        return {
+            "reachable": False,
+            "http_status": None,
+            "has_captcha": False,
+            "elapsed_ms": elapsed_ms,
+            "vercel_region": os.environ.get("VERCEL_REGION") or "local",
+            "proxy_configured": bool(target_proxy),
+            "error_type": type(exc).__name__,
+            "error_message": str(exc),
+        }
+
+
 def mongo_enabled() -> bool:
     return bool(configured_mongo_uri())
 
@@ -1434,6 +1491,7 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
         "account": None,
         "timeout": read_float(body, "timeout", default=25.0, minimum=5.0, maximum=120.0),
         "retry_times": read_int(body, "retry_times", default=6, minimum=1, maximum=30),
+        "proxy": str(body.get("proxy") or "").strip(),
         "created_at": created_at,
         "expires_at": created_at + ttl_days * 24 * 60 * 60,
     }
@@ -1597,10 +1655,11 @@ def make_client(body: dict[str, Any]) -> mbbank.MBBank:
     retry_default = 3 if os.environ.get("VERCEL") else 6
     retry_times = read_int(body, "retry_times", default=retry_default, minimum=1, maximum=retry_limit)
     timeout = read_float(body, "timeout", default=25.0, minimum=5.0, maximum=120.0)
+    proxy = configured_mbbank_proxy(body)
     # Reuse the MB session for warm Vercel invocations instead of solving a
     # captcha (ONNX inference) on every API request. The key is a one-way hash,
     # the cache is process-local, bounded, and short-lived.
-    cache_key = hash_text(f"{username}\0{password}\0{retry_times}\0{timeout}")
+    cache_key = hash_text(f"{username}\0{password}\0{retry_times}\0{timeout}\0{proxy}")
     now = time.monotonic()
     with REAL_CLIENT_CACHE_LOCK:
         expired = [
@@ -1617,12 +1676,15 @@ def make_client(body: dict[str, Any]) -> mbbank.MBBank:
             REAL_CLIENT_CACHE.move_to_end(cache_key)
             return entry["client"]
 
-        client = mbbank.MBBank(
-            username=username,
-            password=password,
-            retry_times=retry_times,
-            timeout=timeout,
-        )
+        kwargs: dict[str, Any] = {
+            "username": username,
+            "password": password,
+            "retry_times": retry_times,
+            "timeout": timeout,
+        }
+        if proxy:
+            kwargs["proxy"] = proxy
+        client = mbbank.MBBank(**kwargs)
         client._gateway_request_lock = threading.RLock()
         REAL_CLIENT_CACHE[cache_key] = {
             "client": client,
@@ -2563,6 +2625,28 @@ def classify_error(exc: Exception) -> tuple[int, dict[str, Any]]:
         }
     if isinstance(exc, (CapchaError, BankNotFoundError, MBBankError)):
         return HTTPStatus.BAD_GATEWAY, {"type": exc.__class__.__name__, "message": str(exc)}
+    if isinstance(exc, requests.exceptions.Timeout):
+        region = os.environ.get("VERCEL_REGION") or "local"
+        proxy_set = bool(configured_mbbank_proxy())
+        return HTTPStatus.GATEWAY_TIMEOUT, {
+            "type": exc.__class__.__name__,
+            "message": str(exc),
+            "message_vi": (
+                f"Ket noi toi online.mbbank.com.vn bi qua thoi gian (region={region}, proxy={'on' if proxy_set else 'off'}). "
+                "MBBank thuong chan/treo IP cloud datacenter nuoc ngoai. Hay dat bien moi truong MBBANK_PROXY bang proxy IP Viet Nam "
+                "(vi du http://user:pass@ip:port) hoac nhap Proxy VN trong form."
+            ),
+            "vercel_region": region,
+            "proxy_configured": proxy_set,
+        }
+    if isinstance(exc, requests.exceptions.RequestException):
+        return HTTPStatus.BAD_GATEWAY, {
+            "type": exc.__class__.__name__,
+            "message": str(exc),
+            "message_vi": "Loi mang khi ket noi toi MBBank. Kiem tra lai MBBANK_PROXY hoac thu lai sau.",
+            "vercel_region": os.environ.get("VERCEL_REGION") or "local",
+            "proxy_configured": bool(configured_mbbank_proxy()),
+        }
     if isinstance(exc, ForbiddenError):
         return HTTPStatus.FORBIDDEN, {"type": "Forbidden", "message": str(exc)}
     if isinstance(exc, PermissionError):
@@ -2838,6 +2922,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "secret_configured": secret_is_configured(),
                         "mongo_enabled": mongo_enabled(),
                         "mongo_db": configured_mongo_db_name() if mongo_enabled() else None,
+                        "vercel_region": os.environ.get("VERCEL_REGION") or "local",
+                        "mbbank_proxy_configured": bool(configured_mbbank_proxy()),
                         "history_cache_seconds": configured_history_cache_seconds(),
                         "telegram_auth": {
                             **get_telegram_bot_config(),
@@ -2872,6 +2958,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         if parsed.path.startswith("/api/auth/telegram/qr/status/"):
             self.send_disabled_endpoint("auth.telegram_qr.disabled")
+            return
+        if parsed.path == "/api/mbbank/ping":
+            try:
+                body = request_body_from_query(parsed)
+                require_admin_telegram_user(parsed, body, self.headers)
+                result = probe_mbbank_connectivity(
+                    proxy=str(body.get("proxy") or "").strip(),
+                    timeout=read_float(body, "timeout", default=8.0, minimum=2.0, maximum=25.0),
+                )
+                self.send_json(
+                    HTTPStatus.OK if result.get("reachable") else HTTPStatus.GATEWAY_TIMEOUT,
+                    response_payload(ok=bool(result.get("reachable")), action="mbbank.ping", mode="real", data=result),
+                )
+            except Exception as exc:
+                status, error = classify_error(exc)
+                self.send_json(status, response_payload(ok=False, action="mbbank.ping", mode="real", error=error))
             return
         if parsed.path == "/api/auth/me":
             try:

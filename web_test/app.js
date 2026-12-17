@@ -37,6 +37,7 @@ const kpiActiveHolder = document.querySelector("#kpiActiveHolder");
 const kpiCacheTtl = document.querySelector("#kpiCacheTtl");
 
 const ACTIVE_TOKEN_KEY = "mbbank_active_token";
+const PROXY_KEY = "mbbank_proxy_url";
 const TELEGRAM_TOKEN_KEY = "mbbank_telegram_session";
 const TELEGRAM_USER_KEY = "mbbank_telegram_user";
 const PUBLIC_TOKEN_LENGTH = 28;
@@ -354,7 +355,9 @@ function updateKpis() {
   }
   if (kpiCacheTtl) {
     const ttl = Number(healthInfo.history_cache_seconds ?? 15);
-    kpiCacheTtl.textContent = `Cache lịch sử ${ttl}s · Không mở free`;
+    const region = healthInfo.vercel_region || "sin1";
+    const proxyTag = healthInfo.mbbank_proxy_configured ? "Proxy ON" : "Direct";
+    kpiCacheTtl.textContent = `Region ${region} · ${proxyTag} · Cache ${ttl}s`;
   }
 
   const account = sessionAccount(activeMbbankSession);
@@ -533,6 +536,7 @@ function tokenPayload() {
     bank: value("bank") || "MB",
     username: value("username"),
     password: value("password"),
+    proxy: value("mbProxy"),
     account_no: account?.account_no || mbAccountSelect.value,
     ttl_days: numberValue("ttlDays", 30),
     timeout: numberValue("timeout", 25),
@@ -551,6 +555,7 @@ async function checkMbbankAccounts() {
     bank: value("bank") || "MB",
     username: value("username"),
     password: value("password"),
+    proxy: value("mbProxy"),
     timeout: numberValue("timeout", 25),
     retry_times: numberValue("retryTimes", 3),
   };
@@ -890,6 +895,16 @@ document.querySelector("#togglePassword").addEventListener("click", (event) => {
   input.type = isSecret ? "text" : "password";
   event.currentTarget.textContent = isSecret ? "Ẩn" : "Hiện";
 });
+
+const mbProxyInput = document.querySelector("#mbProxy");
+if (mbProxyInput) {
+  mbProxyInput.value = localStorage.getItem(PROXY_KEY) || "";
+  mbProxyInput.addEventListener("input", () => {
+    const p = mbProxyInput.value.trim();
+    if (p) localStorage.setItem(PROXY_KEY, p);
+    else localStorage.removeItem(PROXY_KEY);
+  });
+}
 
 tokenInput.value = localStorage.getItem(ACTIVE_TOKEN_KEY) || "";
 if (tokenInput.value && !isValidTokenFormat(tokenInput.value.trim())) {

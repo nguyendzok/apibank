@@ -79,9 +79,9 @@ class MBBank(MBBankBase):
             encryption_backend=encryption_backend,
             retry_times=retry_times,
         )
-        if proxy is not None:
-            proxy_protocol = proxy.split("://")[0]
-            self.proxy = {proxy_protocol: proxy}
+        if proxy is not None and str(proxy).strip():
+            clean_proxy = str(proxy).strip()
+            self.proxy = {"http": clean_proxy, "https": clean_proxy}
         else:
             self.proxy = {}
         self.timeout = timeout
