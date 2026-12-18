@@ -1690,7 +1690,7 @@ def create_session_token(body: dict[str, Any], telegram_user: dict[str, Any] | N
     account_no = account_number_from_body(body)
     if not account_no:
         raise ValueError("Hay bam Kiem tra tai khoan, chon mot tai khoan MB, roi moi tao phien.")
-    ttl_days = read_int(body, "ttl_days", default=DEFAULT_TOKEN_TTL_DAYS, minimum=1, maximum=365)
+    ttl_days = read_int(body, "ttl_days", default=DEFAULT_TOKEN_TTL_DAYS, minimum=1, maximum=36500)
     created_at = time.time()
     session = {
         "v": TOKEN_VERSION,
@@ -1787,7 +1787,20 @@ def decode_session_token(token: str) -> dict[str, Any]:
             raise ForbiddenError("Token khong thuoc quyen Admin.")
     elif token_doc is None:
         raise ForbiddenError("Token cu khong co xac thuc Admin. Hay dang nhap Admin Telegram de tao token moi.")
-    if float(session.get("expires_at", 0)) < time.time():
+    effective_expires_at = float(session.get("expires_at", 0))
+    if isinstance(token_doc, dict) and token_doc.get("expires_at"):
+        try:
+            doc_exp_raw = str(token_doc["expires_at"]).replace("Z", "+00:00")
+            doc_exp_dt = dt.datetime.fromisoformat(doc_exp_raw)
+            if doc_exp_dt.tzinfo is None:
+                doc_exp_dt = doc_exp_dt.replace(tzinfo=dt.timezone.utc)
+            doc_exp_ts = doc_exp_dt.timestamp()
+            if doc_exp_ts > effective_expires_at:
+                effective_expires_at = doc_exp_ts
+                session["expires_at"] = effective_expires_at
+        except Exception:
+            pass
+    if effective_expires_at < time.time():
         raise ValueError("Token da het han. Hay tao token moi.")
     normalize_bank(session)
     return session
